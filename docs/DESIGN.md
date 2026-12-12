@@ -172,7 +172,12 @@ and 5000, one call's worth, at most), dropping the candle that is still open. It
 asks only once the API is sure to serve the candle that closed last before the
 series began: the API publishes a candle up to a minute after its close, and an
 earlier answer would leave a hole of one candle between the API's history and the
-engine's own candles. The engine receives them as a message, puts them under the
+engine's own candles. The price of exact values is that a rule on a 1min series
+is not evaluated for up to 70 seconds after it is created and after every
+reconnect. If the API's newest closed candle is the one the engine is still
+building, the API's candle replaces it, because after a quiet stream the last
+price the engine saw is not the close. A value that is not a number (`roc` from
+a price of zero) does not exist. The engine receives them as a message, puts them under the
 candles it closed itself (where both have a candle the API's close counts),
 replays the ring through the indicators and marks the series ready. The same
 replay creates any further indicator on a series that is already warm, without

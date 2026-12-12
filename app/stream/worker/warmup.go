@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -250,7 +251,10 @@ func (w *Warmup) fetch(ctx context.Context, key seriesKey, bars int, since time.
 	switch {
 	case errors.Is(err, twelvedata.ErrNoData):
 		return nil, true, nil
-	case errors.As(err, &refused) && refused.Code >= 400 && refused.Code < 500:
+	// Only an answer about the symbol itself ends the wait for history. A
+	// refusal of the key or the plan is retried: a series made ready without
+	// its history has no values, which would clear a rule that has fired.
+	case errors.As(err, &refused) && (refused.Code == http.StatusBadRequest || refused.Code == http.StatusNotFound):
 		w.log.WarnContext(ctx, "the API refuses the history of a candle series; its indicators start from the engine's own candles",
 			"symbol", key.symbol, "interval", key.interval, "error", err)
 		return nil, true, nil

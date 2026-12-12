@@ -193,8 +193,8 @@ func TestWarmMergesHistory(t *testing.T) {
 		t.Fatalf("own candles = %v, want %v", got, want)
 	}
 
-	// The API has minutes -3 to 2 and, as it happens, a candle for minute 5.
-	api := append(history(6, 2, 1, 2, 3, 100, 101, 102), history(1, 5, 999)...)
+	// The API has minutes -3 to 2.
+	api := history(6, 2, 1, 2, 3, 100, 101, 102)
 	h.settle(func() { warm{symbol: symbol, interval: "1min", bars: api}.apply(h.engine) })
 	if got, want := ring(sr), []string{"-3:1", "-2:2", "-1:3", "0:100", "1:101", "2:102", "3:13", "4:14"}; !slices.Equal(got, want) {
 		t.Fatalf("merged candles = %v, want %v", got, want)
@@ -224,6 +224,55 @@ func TestWarmMergesHistory(t *testing.T) {
 	if v, ok := (*previousView)(s).Value(parsedRef(t, sma)); !ok || v != (101.0+102+13+14)/4 {
 		t.Errorf("previous value on the closing tick = %v (exists %t), want the value before it", v, ok)
 	}
+}
+
+// When the API's last closed candle is the one the engine is still building,
+// the stream went quiet inside it and the last price seen is not its close.
+// The API's candle counts, and the next tick does not close it a second time.
+func TestWarmTakesTheOpenCandleFromTheAPI(t *testing.T) {
+	const symbol = "BTC/USD"
+	sma := ind("sma", "1min", `"time_period":2`)
+	h := openHarness(t, t.TempDir(), newClock(), slog.DiscardHandler)
+	h.rule0("u1", "sma", []string{symbol}, cmp(sma, "gt", num(1e9)))
+	submit := func(ticks ...stream.Tick) {
+		t.Helper()
+		h.settle(func() {
+			if err := h.engine.submit(ticks); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	submit(minuteTicks(symbol, 0, []float64{10, 11, 12})...)
+	sr := h.engine.symbols[symbol].seriesFor("1min")
+
+	h.settle(func() {
+		warm{symbol: symbol, interval: "1min", bars: history(3, 2, 100, 101, 105)}.apply(h.engine)
+	})
+	want := []string{"0:100", "1:101", "2:105"}
+	if got := ring(sr); !slices.Equal(got, want) {
+		t.Fatalf("candles after the history = %v, want %v", got, want)
+	}
+	submit(tk(symbol, 106, ms(3, 0)), tk(symbol, 107, ms(4, 0)))
+	want = append(want, "3:106")
+	if got := ring(sr); !slices.Equal(got, want) {
+		t.Fatalf("candles after the next ticks = %v, want %v", got, want)
+	}
+}
+
+// An indicator value that is not a number does not exist: its comparisons
+// are false and no alert carries it.
+func TestNonFiniteIndicatorValueDoesNotExist(t *testing.T) {
+	const symbol = "EVAL:ZERO"
+	roc := ind("roc", "1min", `"time_period":1`)
+	h := openHarness(t, t.TempDir(), newClock(), slog.DiscardHandler)
+	h.rule0("u1", "roc", []string{symbol}, cmp(roc, "gt", num(5)))
+	h.settle(func() {
+		if err := h.engine.submit(minuteTicks(symbol, 0, []float64{0, 5, 5, 10, 10})); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// roc is +Inf on the second candle, 0 on the third and 100 on the fourth.
+	h.wantFired(fired{"roc", symbol, ms(4, 0)})
 }
 
 // When the API has closed candles after the one the engine is still

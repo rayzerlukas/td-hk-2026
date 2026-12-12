@@ -2,9 +2,11 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
 	"github.com/rayzerlukas/td-hk-2026/pkg/candle"
@@ -202,10 +204,17 @@ func (sr *series) add(k closed, event uint64) {
 		for i := range c.outs {
 			o := &c.outs[i]
 			o.prev, o.had = o.cur, o.has
-			o.cur, o.has = c.scratch[i], true
+			o.cur, o.has = c.scratch[i], finite(c.scratch[i])
 			o.changed = event
 		}
 	}
+}
+
+// finite reports whether v is a number an alert can carry. An indicator can
+// leave the numbers (roc from a price of zero divides by it); such a value
+// does not exist, which makes its comparisons false.
+func finite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // amend gives the closed candle that starts at start a new close from a
@@ -249,8 +258,8 @@ func (sr *series) replay(c *calc, event uint64) {
 	for i := range c.outs {
 		o := &c.outs[i]
 		o.prev, o.had = o.cur, o.has
-		o.cur, o.has = 0, ok
-		if ok {
+		o.cur, o.has = 0, ok && finite(c.scratch[i])
+		if o.has {
 			o.cur = c.scratch[i]
 		}
 		o.changed = event
@@ -272,11 +281,13 @@ func (sr *series) replayAll(event uint64) {
 func (sr *series) merge(api []candle.Candle) {
 	if open, building := sr.builder.Open(); building && len(api) > 0 {
 		n := len(api)
-		if api[n-1].Start.After(open.Start) {
-			// The API has closed candles after the one being built: no tick
-			// arrived to close it, because the stream was down. The API has
-			// that candle and the ones after it; a builder still holding it
-			// would close it again with the price from before the gap.
+		if !api[n-1].Start.Before(open.Start) {
+			// The API has the candle being built as a closed one, and maybe
+			// candles after it: no tick arrived to close it, because the
+			// stream was down or the symbol quiet. A builder still holding it
+			// would close it again with the last price it saw, which after a
+			// gap is not the close. A price that still comes in for the
+			// candle corrects it when the builder closes it a second time.
 			sr.builder = candle.NewBuilder(sr.interval)
 		} else {
 			// The candle being built is the builder's to close: it sees
@@ -296,10 +307,11 @@ func (sr *series) merge(api []candle.Candle) {
 		if n := len(merged); n > 0 && start <= merged[n-1].start {
 			continue
 		}
-		// What is known about an API candle is only its close, so any late
-		// price inside it may correct it, unless the engine saw the candle
-		// too and knows which minute its last price was from.
-		minute := start
+		// What is known about an API candle is only its close, which is a
+		// price of its last minute: only a late price of that minute may
+		// correct it, unless the engine saw the candle too and knows which
+		// minute its last price was from.
+		minute := start + int64(sr.interval.Duration-time.Minute)
 		for i < len(own) && own[i].start < start {
 			i++
 		}
