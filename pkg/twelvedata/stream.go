@@ -60,7 +60,13 @@ var heartbeatMessage = []byte(`{"action":"heartbeat"}`)
 type PriceEvent struct {
 	Symbol string
 	Price  float64
-	Time   time.Time // from the event's unix-seconds timestamp, UTC
+	// Time is the event's unix-seconds timestamp, in UTC. The stream stamps
+	// a price with the minute it belongs to, not with the moment of the price.
+	Time time.Time
+	// Received is when the client read the event, in UTC: the moment of the
+	// price as far as anyone downstream can know it. It never goes back from
+	// one event to the next, also when the system clock is set back.
+	Received time.Time
 }
 
 // StreamConfig configures a Stream. Zero durations take the defaults in the comments.
@@ -71,7 +77,13 @@ type StreamConfig struct {
 	// Handle receives every price event, in arrival order, on the reader goroutine.
 	// The client reads the next frame only after Handle returns: a slow handler is
 	// backpressure onto the connection, never a dropped tick.
-	Handle         func(ctx context.Context, ev PriceEvent)
+	Handle func(ctx context.Context, ev PriceEvent)
+	// OnConnect, if set, is called each time a connection is up, before the
+	// symbols are subscribed on it: when it returns no price event of the new
+	// connection has been handled yet, and every event that follows was
+	// preceded by it. It runs on the connection's writing goroutine, so it
+	// should return quickly.
+	OnConnect      func(ctx context.Context)
 	HeartbeatEvery time.Duration // 10s
 	SilenceLimit   time.Duration // 30s: reconnect when nothing at all arrived for this long
 	SettleDelay    time.Duration // 1s: how long subscription changes are collected before one message is sent
@@ -127,6 +139,11 @@ type Stream struct {
 	lastError      string
 	lastNotice     string
 	lastNoticeAt   time.Time
+
+	// lastReceived is the arrival time given to the last frame. Only the
+	// reader of the current connection touches it, and connections do not
+	// overlap.
+	lastReceived time.Time
 }
 
 // NewStream returns a Stream that wants no symbols yet. Nothing is dialled
@@ -376,6 +393,12 @@ func (s *Stream) disconnectedNow(err error) time.Duration {
 // sent, then sends heartbeats and subscription changes until ctx ends, the
 // reader ends (both return nil) or a write fails.
 func (s *Stream) control(ctx context.Context, conn *websocket.Conn, sent map[string]struct{}, readDone <-chan struct{}) error {
+	// Before the subscription, because the server sends prices as soon as
+	// it has one: whoever needs to prepare for the events of a new
+	// connection must be done before the first of them can arrive.
+	if s.cfg.OnConnect != nil {
+		s.cfg.OnConnect(ctx)
+	}
 	if err := s.send(conn, symbolMessages("subscribe", sortedKeys(sent), maxSymbolBytes)); err != nil {
 		return err
 	}
@@ -516,9 +539,24 @@ func (s *Stream) read(ctx, readCtx context.Context, conn *websocket.Conn) error 
 		// During shutdown the reader stays only to receive the server's
 		// close frame; what else arrives is no longer handled.
 		if ctx.Err() == nil {
-			s.handle(ctx, data)
+			s.handle(ctx, data, s.received())
 		}
 	}
+}
+
+// received returns the arrival time of the frame that was just read. It is
+// the wall clock, because it ends up in alerts, but it never goes back: a
+// clock that is set back between two frames must not make the later price
+// look like the earlier one.
+func (s *Stream) received() time.Time {
+	// Round(0) drops the monotonic reading, which has no meaning once the
+	// time is stored.
+	now := time.Now().UTC().Round(0)
+	if now.Before(s.lastReceived) {
+		now = s.lastReceived
+	}
+	s.lastReceived = now
+	return now
 }
 
 // serverFrame is the union of the server events the client reads.
@@ -556,9 +594,9 @@ func (r *symbolRef) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// handle processes one server frame. A frame the client cannot use is noted
-// and skipped; it never ends the connection.
-func (s *Stream) handle(ctx context.Context, data []byte) {
+// handle processes one server frame that arrived at received. A frame the
+// client cannot use is noted and skipped; it never ends the connection.
+func (s *Stream) handle(ctx context.Context, data []byte, received time.Time) {
 	var frame serverFrame
 	if err := json.Unmarshal(data, &frame); err != nil {
 		// Not JSON, or a field of another type than documented (a price
@@ -575,12 +613,13 @@ func (s *Stream) handle(ctx context.Context, data []byte) {
 		seconds := int64(frame.Timestamp)
 		nanos := int64((frame.Timestamp - float64(seconds)) * float64(time.Second))
 		s.mu.Lock()
-		s.lastEvent = time.Now()
+		s.lastEvent = received
 		s.mu.Unlock()
 		s.cfg.Handle(ctx, PriceEvent{
-			Symbol: frame.Symbol,
-			Price:  *frame.Price,
-			Time:   time.Unix(seconds, nanos).UTC(),
+			Symbol:   frame.Symbol,
+			Price:    *frame.Price,
+			Time:     time.Unix(seconds, nanos).UTC(),
+			Received: received,
 		})
 		return
 	case "subscribe-status":

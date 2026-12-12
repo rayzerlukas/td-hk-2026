@@ -225,11 +225,13 @@ type fired struct {
 	At     int
 }
 
-// alertRow is a stored alert with what identifies it.
+// alertRow is a stored alert with what identifies it and the values it
+// reports, as the JSON object that is stored.
 type alertRow struct {
 	fired
-	ID   string
-	User string
+	ID     string
+	User   string
+	Values string
 }
 
 // alertRows returns every stored alert in the order they were written.
@@ -253,7 +255,7 @@ func (h *harness) alertCount() int {
 func (h *harness) alertRowsAfter(skip int) []alertRow {
 	h.t.Helper()
 	rows, err := h.db.Reader().Query(
-		`SELECT alert_id, user_id, rule_id, symbol, triggered_at FROM alerts ORDER BY seq LIMIT -1 OFFSET ?`, skip)
+		`SELECT alert_id, user_id, rule_id, symbol, triggered_at, vals FROM alerts ORDER BY seq LIMIT -1 OFFSET ?`, skip)
 	if err != nil {
 		h.t.Fatalf("read alerts: %v", err)
 	}
@@ -264,7 +266,7 @@ func (h *harness) alertRowsAfter(skip int) []alertRow {
 			a           alertRow
 			triggeredAt int64
 		)
-		if err := rows.Scan(&a.ID, &a.User, &a.Rule, &a.Symbol, &triggeredAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.User, &a.Rule, &a.Symbol, &triggeredAt, &a.Values); err != nil {
 			h.t.Fatalf("read alerts: %v", err)
 		}
 		since := storage.FromUnixNano(triggeredAt).Sub(base)
@@ -300,8 +302,8 @@ func (h *harness) wantFired(want ...fired) {
 	}
 }
 
-// state returns the stored fire state and symbol state, one line per row,
-// sorted, so that two databases can be compared.
+// state returns the stored fire state, symbol state and candles, one line
+// per row, sorted, so that two databases can be compared.
 func (h *harness) state() []string {
 	h.t.Helper()
 	repo := streamrepo.New(h.db)
@@ -319,6 +321,25 @@ func (h *harness) state() []string {
 	}
 	for _, s := range symbols {
 		lines = append(lines, fmt.Sprintf("symbol %s: last %v at +%v", s.Symbol, s.LastPrice, s.LastTime.Sub(base)))
+	}
+	rows, err := h.db.Reader().Query(`SELECT symbol, interval, start, close FROM candles`)
+	if err != nil {
+		h.t.Fatalf("read candles: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			symbol, interval string
+			start            int64
+			closePrice       float64
+		)
+		if err := rows.Scan(&symbol, &interval, &start, &closePrice); err != nil {
+			h.t.Fatalf("read candles: %v", err)
+		}
+		lines = append(lines, fmt.Sprintf("candle %s %s +%v: close %v", symbol, interval, storage.FromUnixNano(start).Sub(base), closePrice))
+	}
+	if err := rows.Err(); err != nil {
+		h.t.Fatalf("read candles: %v", err)
 	}
 	slices.Sort(lines)
 	return lines

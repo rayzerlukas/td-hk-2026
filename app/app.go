@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -35,7 +36,8 @@ import (
 const maxBodyBytes = 16 << 20
 
 // App is the engine with everything it owns: the databases, the tick engine,
-// the live price feed into it and the HTTP handler built on top of them.
+// the live price feed and the candle warm-up into it, and the HTTP handler
+// built on top of them.
 type App struct {
 	addr string
 	log  *slog.Logger
@@ -44,7 +46,9 @@ type App struct {
 	cache  *twelvedata.SQLiteCache
 	engine *streamservice.Engine
 	// feed is nil when the live price stream is switched off.
-	feed   *streamworker.Feed
+	feed *streamworker.Feed
+	// warmup is nil when no Twelve Data key is configured.
+	warmup *streamworker.Warmup
 	router *gin.Engine
 }
 
@@ -52,7 +56,7 @@ type App struct {
 // loads the engine's state from it and wires the domains. The caller must
 // Close the App.
 func New(cfg config.Config, log *slog.Logger) (*App, error) {
-	return newWithTwelveData(cfg, log, twelvedata.DefaultStreamURL, twelvedata.DefaultBaseURL)
+	return newWithTwelveData(cfg, log, twelvedata.DefaultStreamURL, twelvedata.DefaultBaseURL, time.After)
 }
 
 // streamOffReason says why the live price stream does not run, or "" if it
@@ -69,8 +73,10 @@ func streamOffReason(cfg config.Config) string {
 }
 
 // newWithTwelveData is New with the addresses of the price stream and of the
-// REST API, which tests point at fakes.
-func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL string) (*App, error) {
+// REST API, which tests point at fakes, and with the timer the candle warm-up
+// waits on, which a test replaces so as not to wait for a real minute to pass.
+func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL string,
+	after func(time.Duration) <-chan time.Time) (*App, error) {
 	db, err := storage.Open(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("open storage in %s: %w", cfg.DataDir, err)
@@ -81,6 +87,7 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 	// interface would not be it.
 	var (
 		cache     *twelvedata.SQLiteCache
+		client    *twelvedata.Client
 		backtests dailycontroller.Backtester
 		credits   webcontroller.CreditSource
 	)
@@ -96,7 +103,7 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 		if cache = openCache(cfg.DataDir, log); cache != nil {
 			clientCfg.Cache = cache
 		}
-		client := twelvedata.NewClient(clientCfg)
+		client = twelvedata.NewClient(clientCfg)
 		backtests = dailyservice.New(dailyservice.FromClient(client), time.Now, log)
 		credits = client
 	} else {
@@ -106,6 +113,17 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 	rules := rulerepository.New(db)
 	alerts := alertrepository.New(db)
 	engine := streamservice.New(db, rules, alerts, streamrepository.New(db), log, time.Now)
+
+	// The history of live candle series comes from the REST API. Registered
+	// before Load, which asks for the series of the stored rules.
+	var warmup *streamworker.Warmup
+	if client != nil {
+		warmup = streamworker.NewWarmup(client, engine, log, time.Now, after)
+		engine.OnWarmupNeeded(warmup.Request)
+	} else {
+		log.Info("warm-up of live candle series is off; live indicator rules are not evaluated",
+			"reason", "TWELVEDATA_API_KEY is not set")
+	}
 
 	var (
 		feed   *streamworker.Feed
@@ -127,7 +145,7 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 		log.Info("live price stream is off", "reason", streamOff)
 	}
 
-	a := &App{addr: cfg.Addr(), log: log, db: db, cache: cache, engine: engine, feed: feed}
+	a := &App{addr: cfg.Addr(), log: log, db: db, cache: cache, engine: engine, feed: feed, warmup: warmup}
 	if err := engine.Load(context.Background()); err != nil {
 		return nil, errors.Join(fmt.Errorf("load engine state: %w", err), a.Close())
 	}
@@ -149,7 +167,7 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 		httpx.Error(c, http.StatusMethodNotAllowed, "method "+c.Request.Method+" is not allowed on "+c.Request.URL.Path)
 	})
 
-	webcontroller.New(stream, streamOff, credits).Register(r)
+	webcontroller.New(stream, streamOff, credits, engine).Register(r)
 	rulecontroller.New(ruleService, log).Register(r)
 	dailycontroller.New(ruleService, backtests, log).Register(r)
 	alertcontroller.New(alerts, log).Register(r)
@@ -189,10 +207,11 @@ func (a *App) Handler() http.Handler {
 	return a.router
 }
 
-// Run starts the engine loop, serves HTTP and feeds live prices until ctx is
-// cancelled. It then lets the requests in flight finish and stops the engine
-// only after the HTTP server and the feed have stopped, so no request and no
-// tick is left waiting for an engine that is gone. If the engine loop ends
+// Run starts the engine loop, serves HTTP and feeds live prices and candle
+// history until ctx is cancelled. It then lets the requests in flight finish
+// and stops the engine only after the HTTP server, the feed and the warm-up
+// have stopped, so no request, tick or history is left waiting for an engine
+// that is gone. If the engine loop ends
 // first, because a commit failed, the others are stopped and the engine's
 // error is returned: the process must exit and start again from the database.
 func (a *App) Run(ctx context.Context) error {
@@ -207,20 +226,34 @@ func (a *App) Run(ctx context.Context) error {
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- httpx.Serve(httpCtx, a.log, a.addr, a.router) }()
 
-	// The feed comes last and connects in the background: the API answers
-	// while the stream is still being dialled, and the engine it feeds is
-	// already running.
+	// The feed and the warm-up come last and work in the background: the
+	// API answers while the stream is still being dialled and history is
+	// still being fetched, and the engine they feed is already running.
 	feedCtx, stopFeed := context.WithCancel(ctx)
 	defer stopFeed()
 	feedDone := make(chan struct{})
 	go func() {
 		defer close(feedDone)
-		if a.feed == nil {
-			return
+		var workers sync.WaitGroup
+		if a.feed != nil {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				if err := a.feed.Run(feedCtx); err != nil {
+					a.log.Error("live price feed stopped with an error", "error", err)
+				}
+			}()
 		}
-		if err := a.feed.Run(feedCtx); err != nil {
-			a.log.Error("live price feed stopped with an error", "error", err)
+		if a.warmup != nil {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				if err := a.warmup.Run(feedCtx); err != nil {
+					a.log.Error("candle warm-up stopped with an error", "error", err)
+				}
+			}()
 		}
+		workers.Wait()
 	}()
 
 	select {

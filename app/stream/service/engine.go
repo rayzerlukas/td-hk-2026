@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	alertrepo "github.com/rayzerlukas/td-hk-2026/app/alert/repository"
@@ -23,6 +24,7 @@ import (
 	rulerepo "github.com/rayzerlukas/td-hk-2026/app/rule/repository"
 	"github.com/rayzerlukas/td-hk-2026/app/stream"
 	streamrepo "github.com/rayzerlukas/td-hk-2026/app/stream/repository"
+	"github.com/rayzerlukas/td-hk-2026/pkg/candle"
 	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
 )
 
@@ -42,7 +44,7 @@ const (
 var ErrStopped = errors.New("stream engine has stopped")
 
 // Engine evaluates stream rules on ticks. Load it, start Run in a goroutine,
-// then use Submit, Create and Delete from any goroutine.
+// then use Submit, Create, Delete, Warm and Rewarm from any goroutine.
 type Engine struct {
 	db     *storage.DB
 	rules  *rulerepo.Repository
@@ -66,6 +68,17 @@ type Engine struct {
 	onLive    func(symbols []string)
 	live      []string
 	liveStale bool
+
+	// intervals are the candle sizes of the rule language, shortest first.
+	intervals []candle.Interval
+	// onWarmup is asked for the history of live series; warmups are the
+	// calls the current group owes it, made once the group is committed.
+	onWarmup func(symbol, interval string, bars int)
+	warmups  []warmupCall
+
+	// The number of candle series and how many of them are ready. They are
+	// written by the loop and read by the status endpoint.
+	seriesTotal, seriesReady atomic.Int64
 }
 
 // message is one unit of work for the loop. A new kind of input to the engine
@@ -95,7 +108,7 @@ type reply struct {
 // New builds an engine. now is the clock used for detected_at (time.Now in production).
 func New(db *storage.DB, rules *rulerepo.Repository, alerts *alertrepo.Repository,
 	state *streamrepo.Repository, log *slog.Logger, now func() time.Time) *Engine {
-	return &Engine{
+	e := &Engine{
 		db:      db,
 		rules:   rules,
 		alerts:  alerts,
@@ -107,6 +120,14 @@ func New(db *storage.DB, rules *rulerepo.Repository, alerts *alertrepo.Repositor
 		table:   map[string]*entry{},
 		symbols: map[string]*symbolState{},
 	}
+	for _, name := range condition.StreamIntervals() {
+		// An interval of the rule language that no candle can be built on
+		// is refused when a rule that uses it is compiled.
+		if interval, ok := candle.Lookup(name); ok {
+			e.intervals = append(e.intervals, interval)
+		}
+	}
+	return e
 }
 
 // Run is the engine loop. It returns nil when ctx is cancelled, and an error when
@@ -154,6 +175,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		// Before the replies, so that the stream has been told about a new
 		// rule's symbols by the time the rule's creator hears it exists.
 		e.publishLive(false)
+		e.publishWarmups()
 		for i, env := range group {
 			env.reply <- replies[i]
 		}

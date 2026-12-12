@@ -362,7 +362,7 @@ func TestLiveStream(t *testing.T) {
 	cfg := config.Config{DataDir: t.TempDir(), StreamEnabled: true, TwelveDataAPIKey: key}
 	// This test makes no REST call; the address is one nothing listens on, so
 	// that a call made by mistake fails instead of reaching the real API.
-	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), srv.URL(), "http://127.0.0.1:1")
+	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), srv.URL(), "http://127.0.0.1:1", time.After)
 	if err != nil {
 		t.Fatalf("newWithTwelveData error: %v", err)
 	}
@@ -387,6 +387,7 @@ func TestLiveStream(t *testing.T) {
 		t.Fatalf("client messages = %+v, want the one subscribe for BTC/USD", got)
 	}
 
+	pushed := time.Now()
 	if err := srv.PushPrice("BTC/USD", 42000.5, 1700000000); err != nil {
 		t.Fatalf("push price: %v", err)
 	}
@@ -406,8 +407,15 @@ func TestLiveStream(t *testing.T) {
 		}
 		return len(alerts.Alerts) > 0
 	})
-	if len(alerts.Alerts) != 1 || alerts.Alerts[0].Symbol != "BTC/USD" || alerts.Alerts[0].TriggeredAt != "2023-11-14T22:13:20.000Z" {
-		t.Errorf("alerts = %+v, want one for BTC/USD triggered at the event's timestamp", alerts.Alerts)
+	if len(alerts.Alerts) != 1 || alerts.Alerts[0].Symbol != "BTC/USD" {
+		t.Fatalf("alerts = %+v, want one for BTC/USD", alerts.Alerts)
+	}
+	// The alert is triggered when the price arrived, not at the minute the
+	// event is stamped with (2023-11-14T22:13:20Z).
+	triggered, err := time.Parse(time.RFC3339Nano, alerts.Alerts[0].TriggeredAt)
+	if err != nil || triggered.Before(pushed.Truncate(time.Millisecond)) || triggered.After(time.Now()) {
+		t.Errorf("triggered_at = %q (%v), want the moment the event arrived, between %v and now",
+			alerts.Alerts[0].TriggeredAt, err, pushed)
 	}
 	if st := getStatus(t, a); st.LastEvent == nil || st.Wanted != 1 || st.Reconnects != 0 {
 		t.Errorf("status after the event = %+v, want a last event, 1 wanted, no reconnects", st)
@@ -421,6 +429,118 @@ func TestLiveStream(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), key) {
 		t.Errorf("the log contains the API key:\n%s", logs.String())
+	}
+}
+
+// seriesStatus reads the "series" object of GET /status.
+func seriesStatus(t *testing.T, a *App) (total, ready, warming int) {
+	t.Helper()
+	status, body := call(a, http.MethodGet, "/status", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET /status: status = %d, body = %s, want 200", status, body)
+	}
+	var got struct {
+		Series struct {
+			Total   int `json:"total"`
+			Ready   int `json:"ready"`
+			Warming int `json:"warming"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("GET /status: body = %s: %v", body, err)
+	}
+	return got.Series.Total, got.Series.Ready, got.Series.Warming
+}
+
+// TestLiveIndicatorRule runs the application as it is deployed, with both
+// Twelve Data servers replaced: a rule on an indicator of a live symbol gets
+// its candles from /time_series, is evaluated on the next price event with
+// the indicator computed from them, and is warmed again, without firing
+// again, when the stream reconnects.
+func TestLiveIndicatorRule(t *testing.T) {
+	const key = "live-key-do-not-print"
+	srv := tdtest.NewServer()
+	t.Cleanup(srv.Close)
+	rest := tdtest.NewREST(nil)
+	t.Cleanup(rest.Close)
+	// Newest first, as the API sends them, and long closed.
+	rest.Set("/time_series", "BTC/USD", tdtest.Answer{Body: `{"meta":{"symbol":"BTC/USD","interval":"1min"},"values":[
+		{"datetime":"2024-03-07 10:04:00","open":"1","high":"1","low":"1","close":"104"},
+		{"datetime":"2024-03-07 10:03:00","open":"1","high":"1","low":"1","close":"101"},
+		{"datetime":"2024-03-07 10:02:00","open":"1","high":"1","low":"1","close":"103"},
+		{"datetime":"2024-03-07 10:01:00","open":"1","high":"1","low":"1","close":"102"},
+		{"datetime":"2024-03-07 10:00:00","open":"1","high":"1","low":"1","close":"100"}],"status":"ok"}`})
+
+	cfg := config.Config{DataDir: t.TempDir(), StreamEnabled: true, TwelveDataAPIKey: key, CreditsPerMinute: 590}
+	// The warm-up waits until the API is sure to have the last closed
+	// candle, which here it always has: the wait is over at once.
+	noWait := func(time.Duration) <-chan time.Time {
+		done := make(chan time.Time, 1)
+		done <- time.Now()
+		return done
+	}
+	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), srv.URL(), rest.URL(), noWait)
+	if err != nil {
+		t.Fatalf("newWithTwelveData error: %v", err)
+	}
+	runApp(t, a)
+	eventually(t, "the stream is connected", func() bool { return getStatus(t, a).Connected })
+
+	status, body := call(a, http.MethodPost, "/users/u1/rules",
+		`{"symbols": ["BTC/USD"], "condition": {"left": {"indicator": {"name": "sma", "interval": "1min", "time_period": 3}}, "op": "gt", "right": {"value": 0}}}`)
+	if status != http.StatusCreated {
+		t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
+	}
+	eventually(t, "the rule's series has its history", func() bool {
+		total, ready, warming := seriesStatus(t, a)
+		return total == 1 && ready == 1 && warming == 0
+	})
+	requests := rest.Requests()
+	if len(requests) != 1 || requests[0].Path != "/time_series" || requests[0].Query.Get("symbol") != "BTC/USD" ||
+		requests[0].Query.Get("interval") != "1min" || requests[0].Query.Get("outputsize") != "501" || requests[0].Query.Get("timezone") != "UTC" {
+		t.Fatalf("requests to the API = %+v, want one for 501 1min candles of BTC/USD in UTC", requests)
+	}
+
+	alerts := func() string {
+		t.Helper()
+		status, body := call(a, http.MethodGet, "/users/u1/alerts", "")
+		if status != http.StatusOK {
+			t.Fatalf("GET alerts: status = %d, body = %s, want 200", status, body)
+		}
+		return body
+	}
+	eventually(t, "the symbol is subscribed", func() bool { return len(getStatus(t, a).Subscribed) == 1 })
+	if err := srv.PushPrice("BTC/USD", 42000.5, time.Now().Truncate(time.Minute).Unix()); err != nil {
+		t.Fatalf("push price: %v", err)
+	}
+	eventually(t, "the price event became an alert", func() bool { return strings.Contains(alerts(), `"alert_id"`) })
+	// The mean of the last three closes the API has: 103, 101 and 104.
+	first := alerts()
+	if !strings.Contains(first, `"values":{"sma(1min,time_period=3)":102.66666666666667}`) || strings.Count(first, `"alert_id"`) != 1 {
+		t.Fatalf("alerts = %s, want one with the sma of the API's candles", first)
+	}
+
+	// A new connection: the series waits for its history again, gets it,
+	// and the rule, still true, does not fire a second time.
+	srv.Drop()
+	eventually(t, "the series was warmed again", func() bool {
+		_, ready, _ := seriesStatus(t, a)
+		return len(rest.Requests()) == 2 && ready == 1 && getStatus(t, a).Reconnects == 1
+	})
+	eventually(t, "the symbol is subscribed again", func() bool { return len(getStatus(t, a).Subscribed) == 1 })
+	before := getStatus(t, a).LastEvent
+	if err := srv.PushPrice("BTC/USD", 42001, time.Now().Truncate(time.Minute).Unix()); err != nil {
+		t.Fatalf("push price: %v", err)
+	}
+	eventually(t, "the second price event is through", func() bool {
+		last := getStatus(t, a).LastEvent
+		return last != nil && (before == nil || *last != *before)
+	})
+	// The event is handled once the status shows it; give the engine the
+	// moment it needs to commit an alert, if it wrongly had one.
+	time.Sleep(50 * time.Millisecond)
+	if got := alerts(); got != first {
+		t.Errorf("alerts after the reconnect = %s, want still only %s", got, first)
 	}
 }
 
@@ -486,7 +606,7 @@ func TestBacktest(t *testing.T) {
 
 	logs := &logBuffer{}
 	cfg := config.Config{DataDir: t.TempDir(), TwelveDataAPIKey: key, CreditsPerMinute: 590}
-	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL())
+	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL(), time.After)
 	if err != nil {
 		t.Fatalf("newWithTwelveData error: %v", err)
 	}
@@ -613,7 +733,7 @@ func TestBacktestWithoutKey(t *testing.T) {
 	if want := `{"error":"TWELVEDATA_API_KEY is not configured"}`; status != http.StatusServiceUnavailable || body != want {
 		t.Errorf("backtest without a key: status = %d, body = %s, want 503 %s", status, body, want)
 	}
-	if status, body := call(a, http.MethodGet, "/status", ""); status != http.StatusOK || !strings.HasSuffix(body, `,"credits":null}`) {
+	if status, body := call(a, http.MethodGet, "/status", ""); status != http.StatusOK || !strings.Contains(body, `,"credits":null,`) {
 		t.Errorf("GET /status without a key: status = %d, body = %s, want credits null", status, body)
 	}
 }
@@ -670,7 +790,7 @@ func TestDamagedCache(t *testing.T) {
 
 			logs := &logBuffer{}
 			cfg := config.Config{DataDir: dir, TwelveDataAPIKey: "k", CreditsPerMinute: 590}
-			a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL())
+			a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL(), time.After)
 			if err != nil {
 				t.Fatalf("newWithTwelveData error: %v", err)
 			}

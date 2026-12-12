@@ -146,3 +146,74 @@ func TestWritesFollowTheTransaction(t *testing.T) {
 		t.Errorf("Symbols after rollback = %v, want none", got)
 	}
 }
+
+func candles(t *testing.T, repo *repository.Repository, symbol, interval string, limit int) []repository.Candle {
+	t.Helper()
+	got, err := repo.Candles(context.Background(), symbol, interval, limit)
+	if err != nil {
+		t.Fatalf("Candles: %v", err)
+	}
+	return got
+}
+
+// Candles are stored per symbol and interval, replaced when saved again, and
+// read back oldest first, the newest of them when there are more than asked for.
+func TestCandles(t *testing.T) {
+	db, repo := newRepo(t)
+	start := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	minute := func(symbol, interval string, m int, closePrice float64) repository.Candle {
+		return repository.Candle{Symbol: symbol, Interval: interval, Start: start.Add(time.Duration(m) * time.Minute), Close: closePrice}
+	}
+	if got := candles(t, repo, "EVAL:A", "1min", 10); len(got) != 0 {
+		t.Fatalf("Candles on an empty database = %v, want none", got)
+	}
+
+	update(t, db, func(ctx context.Context, tx *sql.Tx) error {
+		// Not in time order, and between the candles of other series.
+		for _, c := range []repository.Candle{
+			minute("EVAL:A", "1min", 2, 12),
+			minute("EVAL:A", "5min", 0, 50),
+			minute("EVAL:A", "1min", 0, 10),
+			minute("EVAL:B", "1min", 1, 99),
+			minute("EVAL:A", "1min", 1, 11.5),
+			minute("EVAL:A", "1min", 3, 0.1+0.2),
+		} {
+			if err := repo.SaveCandle(ctx, tx, c); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	want := []repository.Candle{
+		minute("EVAL:A", "1min", 0, 10),
+		minute("EVAL:A", "1min", 1, 11.5),
+		minute("EVAL:A", "1min", 2, 12),
+		minute("EVAL:A", "1min", 3, 0.1+0.2),
+	}
+	if got := candles(t, repo, "EVAL:A", "1min", 10); !slices.Equal(got, want) {
+		t.Errorf("Candles = %v, want %v", got, want)
+	}
+	for _, c := range candles(t, repo, "EVAL:A", "1min", 10) {
+		if c.Start.Location() != time.UTC {
+			t.Errorf("candle start %v is not in UTC", c.Start)
+		}
+	}
+	if got := candles(t, repo, "EVAL:A", "1min", 2); !slices.Equal(got, want[2:]) {
+		t.Errorf("the 2 most recent candles = %v, want %v", got, want[2:])
+	}
+	if got := candles(t, repo, "EVAL:A", "5min", 10); !slices.Equal(got, []repository.Candle{minute("EVAL:A", "5min", 0, 50)}) {
+		t.Errorf("5min candles = %v, want the one", got)
+	}
+	if got := candles(t, repo, "EVAL:C", "1min", 10); len(got) != 0 {
+		t.Errorf("candles of a symbol without any = %v, want none", got)
+	}
+
+	// A candle that is saved again is corrected, not added.
+	update(t, db, func(ctx context.Context, tx *sql.Tx) error {
+		return repo.SaveCandle(ctx, tx, minute("EVAL:A", "1min", 1, 77))
+	})
+	want[1].Close = 77
+	if got := candles(t, repo, "EVAL:A", "1min", 10); !slices.Equal(got, want) {
+		t.Errorf("Candles after a correction = %v, want %v", got, want)
+	}
+}

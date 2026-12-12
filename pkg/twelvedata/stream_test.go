@@ -40,6 +40,16 @@ func (r *recorder) all() []PriceEvent {
 	return slices.Clone(r.events)
 }
 
+// withoutArrival returns the events without the time they arrived at, which
+// no test can state in advance.
+func withoutArrival(events []PriceEvent) []PriceEvent {
+	out := slices.Clone(events)
+	for i := range out {
+		out[i].Received = time.Time{}
+	}
+	return out
+}
+
 // logBuffer collects log output from several goroutines.
 type logBuffer struct {
 	mu  sync.Mutex
@@ -245,6 +255,7 @@ func TestStreamDeliversPriceEventsInOrder(t *testing.T) {
 		`{"event":"price","symbol":"AAPL","timestamp":1647950462,"price":0.5}`,
 		`{"event":"price","symbol":"AAPL","timestamp":1647950462,"price":-3}`,
 	}
+	before := time.Now().UTC().Round(0)
 	for _, frame := range frames {
 		push(t, srv, frame)
 	}
@@ -256,13 +267,23 @@ func TestStreamDeliversPriceEventsInOrder(t *testing.T) {
 	}
 	eventually(t, "the last price event is handled", func() bool { return len(rec.all()) >= len(want) })
 	got := rec.all()
-	if !slices.Equal(got, want) {
+	if !slices.Equal(withoutArrival(got), want) {
 		t.Fatalf("handled events:\n got %v\nwant %v", got, want)
 	}
+	// Each event carries when it arrived: now, not the minute it is stamped
+	// with, and never earlier than the event before it.
+	last := before
 	for _, ev := range got {
-		if ev.Time.Location() != time.UTC {
-			t.Errorf("event time %v is not in UTC", ev.Time)
+		if ev.Time.Location() != time.UTC || ev.Received.Location() != time.UTC {
+			t.Errorf("event times %v and %v are not both in UTC", ev.Time, ev.Received)
 		}
+		if ev.Received.Before(last) || ev.Received.After(time.Now()) {
+			t.Errorf("event received at %v, want between the event before it (%v) and now", ev.Received, last)
+		}
+		last = ev.Received
+	}
+	if lastEvent := s.Status().LastEvent; !lastEvent.Equal(last) {
+		t.Errorf("status: last event at %v, want the arrival of the last one (%v)", lastEvent, last)
 	}
 
 	st := s.Status()
@@ -472,8 +493,68 @@ func TestStreamReconnectsAfterDrop(t *testing.T) {
 		{Symbol: "BTC/USD", Price: 100, Time: time.Unix(1700000000, 0).UTC()},
 		{Symbol: "BTC/USD", Price: 101, Time: time.Unix(1700000001, 0).UTC()},
 	}
-	if got := rec.all(); !slices.Equal(got, want) {
+	if got := rec.all(); !slices.Equal(withoutArrival(got), want) {
 		t.Errorf("handled events = %v, want %v", got, want)
+	}
+}
+
+// The arrival time is the wall clock, but it never goes back: a clock that
+// is set back must not put a later price before an earlier one.
+func TestStreamArrivalTimeNeverGoesBack(t *testing.T) {
+	s := NewStream(StreamConfig{})
+	first := s.received()
+	if first.Location() != time.UTC || time.Since(first) > time.Minute || time.Since(first) < 0 {
+		t.Fatalf("arrival time %v, want now, in UTC", first)
+	}
+	// As if the clock had been an hour ahead when the last frame came.
+	ahead := first.Add(time.Hour)
+	s.lastReceived = ahead
+	for range 3 {
+		if got := s.received(); !got.Equal(ahead) {
+			t.Fatalf("arrival time after the clock went back = %v, want it held at %v", got, ahead)
+		}
+	}
+}
+
+// OnConnect runs on every connection, the first and each one after a
+// reconnect, before anything is subscribed on it: no price event of the
+// connection can be handled before it has returned.
+func TestStreamOnConnectRunsBeforeSubscribing(t *testing.T) {
+	srv := newServer(t)
+	rec := &recorder{}
+	cfg := testConfig(srv)
+	cfg.Handle = rec.handle
+	var (
+		mu sync.Mutex
+		// What the server had been sent, and what had been handled, each
+		// time OnConnect ran.
+		messages, handled []int
+	)
+	cfg.OnConnect = func(context.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		messages = append(messages, len(srv.Messages()))
+		handled = append(handled, len(rec.all()))
+	}
+	s := NewStream(cfg)
+	s.SetSymbols([]string{"BTC/USD"})
+	start(t, s)
+	eventually(t, "subscribed", func() bool { return len(s.Status().Subscribed) == 1 })
+	pushPrice(t, srv, "BTC/USD", 100, 1700000000)
+	eventually(t, "the first event is handled", func() bool { return len(rec.all()) == 1 })
+
+	srv.Drop()
+	eventually(t, "subscribed again", func() bool { return len(texts(srv, 2)) == 1 })
+	pushPrice(t, srv, "BTC/USD", 101, 1700000060)
+	eventually(t, "an event is handled on the new connection", func() bool { return len(rec.all()) == 2 })
+
+	mu.Lock()
+	defer mu.Unlock()
+	// One subscribe per connection: none sent when the first OnConnect ran,
+	// only the first connection's when the second ran.
+	if !slices.Equal(messages, []int{0, 1}) || !slices.Equal(handled, []int{0, 1}) {
+		t.Errorf("when OnConnect ran, %v client messages had been sent and %v events handled; want [0 1] and [0 1]",
+			messages, handled)
 	}
 }
 

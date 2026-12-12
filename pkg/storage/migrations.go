@@ -55,6 +55,18 @@ var migrations = []string{
 		last_time  INTEGER NOT NULL, -- unix nanoseconds
 		last_price REAL NOT NULL
 	) WITHOUT ROWID;`,
+
+	`-- The closed candles of every symbol whose ticks cannot be had again
+	-- (EVAL:), on every stream interval. They are the history its indicators
+	-- are rebuilt from after a restart; the candle still being built follows
+	-- from symbol_state.
+	CREATE TABLE candles (
+		symbol   TEXT NOT NULL,
+		interval TEXT NOT NULL,
+		start    INTEGER NOT NULL, -- unix nanoseconds
+		close    REAL NOT NULL,
+		PRIMARY KEY (symbol, interval, start)
+	) WITHOUT ROWID;`,
 }
 
 // migrate brings db up to len(steps) and reports how many steps it applied.
