@@ -136,9 +136,10 @@ Where the task left a choice, the engine does this, and says so in its errors:
   1min candles is up to 70 seconds after the rule is created (the API serves a
   closed candle that late). Not evaluated means it neither fires nor re-arms.
 - **Live candles are built from the WebSocket's prices.** On BTC/USD the closes
-  equal the API's candles exactly. On EUR/USD we saw the last price of a minute
-  differ from the API's close by 0.00001 on some candles, which moves a 1min
-  RSI by up to about 1%; the engine's arithmetic on the same candles is exact.
+  equal the API's candles exactly. On EUR/USD the WebSocket's last price of a
+  minute differed from the API's close by 0.00001 to 0.00003 while we watched,
+  which moves a 1min RSI by about 1%; the engine's arithmetic on the same
+  candles is exact.
 - **`POST /eval/ticks`** accepts only `EVAL:` symbols and is all or nothing.
 
 ## For agents
