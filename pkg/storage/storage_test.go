@@ -466,3 +466,58 @@ func TestUnixNanoRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// TestOpenFileKeepsFilesIndependent opens a second file next to engine.db:
+// each gets its own schema and version, and a write transaction held open on
+// one never blocks a write on the other.
+func TestOpenFileKeepsFilesIndependent(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	engine := openTest(t, dir)
+	other, err := OpenFile(dir, "other.db", []string{
+		`CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+		`CREATE INDEX kv_by_v ON kv (v)`,
+	})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+
+	if v := userVersion(t, other.writer); v != 2 {
+		t.Errorf("other.db user_version = %d, want 2", v)
+	}
+	if v := userVersion(t, engine.writer); v != len(migrations) {
+		t.Errorf("engine.db user_version = %d, want %d", v, len(migrations))
+	}
+	var n int
+	if err := other.Reader().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'rules'`).Scan(&n); err != nil {
+		t.Fatalf("look for rules in other.db: %v", err)
+	}
+	if n != 0 {
+		t.Error("other.db has the engine's rules table")
+	}
+
+	err = engine.Update(ctx, func(tx *sql.Tx) error {
+		if err := insertRule(ctx, tx, "r1"); err != nil {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return other.Update(writeCtx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(writeCtx, `INSERT INTO kv (k, v) VALUES ('a', 'b')`)
+			return err
+		})
+	})
+	if err != nil {
+		t.Fatalf("write other.db inside an engine.db transaction: %v", err)
+	}
+	if n := countRules(t, engine); n != 1 {
+		t.Errorf("engine rules = %d, want 1", n)
+	}
+	if err := other.Reader().QueryRow(`SELECT COUNT(*) FROM kv`).Scan(&n); err != nil {
+		t.Fatalf("count kv: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("other.db rows = %d, want 1", n)
+	}
+}

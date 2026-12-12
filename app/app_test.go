@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -357,9 +360,11 @@ func TestLiveStream(t *testing.T) {
 
 	logs := &logBuffer{}
 	cfg := config.Config{DataDir: t.TempDir(), StreamEnabled: true, TwelveDataAPIKey: key}
-	a, err := newWithStream(cfg, slog.New(slog.NewTextHandler(logs, nil)), srv.URL())
+	// This test makes no REST call; the address is one nothing listens on, so
+	// that a call made by mistake fails instead of reaching the real API.
+	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), srv.URL(), "http://127.0.0.1:1")
 	if err != nil {
-		t.Fatalf("newWithStream error: %v", err)
+		t.Fatalf("newWithTwelveData error: %v", err)
 	}
 	stop := runApp(t, a)
 
@@ -453,6 +458,238 @@ func TestStreamOff(t *testing.T) {
 				`{"symbols": ["BTC/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 0}}}`)
 			if status != http.StatusCreated {
 				t.Errorf("POST rule: status = %d, body = %s, want 201", status, body)
+			}
+		})
+	}
+}
+
+// TestBacktest runs the application as it is deployed, with only the Twelve
+// Data REST API replaced: a rule posted through the API is backtested on the
+// candles the API serves, a second backtest is answered from the cache, and
+// the status endpoint accounts for the credit.
+func TestBacktest(t *testing.T) {
+	const key = "rest-key-do-not-print"
+	rest := tdtest.NewREST(nil)
+	t.Cleanup(rest.Close)
+	// Newest first, as the API sends them, and old enough to be closed
+	// whenever the test runs.
+	rest.Set("/time_series", "AAPL", tdtest.Answer{Body: `{"meta":{"symbol":"AAPL","interval":"1day"},"values":[
+		{"datetime":"2024-03-07","open":"1","high":"1","low":"1","close":"356.5","volume":"1"},
+		{"datetime":"2024-03-06","open":"1","high":"1","low":"1","close":"354","volume":"1"},
+		{"datetime":"2024-03-05","open":"1","high":"1","low":"1","close":"355.63","volume":"1"},
+		{"datetime":"2024-03-04","open":"1","high":"1","low":"1","close":"350","volume":"1"},
+		{"datetime":"2024-03-01","open":"1","high":"1","low":"1","close":"360","volume":"1"}],"status":"ok"}`})
+	rest.Set("/time_series", "NOPE", tdtest.Answer{Status: http.StatusNotFound,
+		Body: `{"code":404,"message":"**symbol** or **figi** parameter is missing or invalid.","status":"error"}`})
+	rest.Set("/time_series", "DOWN", tdtest.Answer{Status: http.StatusInternalServerError,
+		Body: `{"code":500,"message":"Internal server error, key ` + key + `","status":"error"}`})
+
+	logs := &logBuffer{}
+	cfg := config.Config{DataDir: t.TempDir(), TwelveDataAPIKey: key, CreditsPerMinute: 590}
+	a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL())
+	if err != nil {
+		t.Fatalf("newWithTwelveData error: %v", err)
+	}
+	runApp(t, a)
+
+	create := func(symbols string) string {
+		t.Helper()
+		status, body := call(a, http.MethodPost, "/users/u1/rules",
+			`{"symbols": `+symbols+`, "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 355}}}`)
+		var created struct {
+			RuleID string `json:"rule_id"`
+		}
+		if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+			t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
+		}
+		return created.RuleID
+	}
+	credits := func() (requests, cacheHits int) {
+		t.Helper()
+		status, body := call(a, http.MethodGet, "/status", "")
+		var got struct {
+			Credits *struct {
+				PerMinute int `json:"per_minute"`
+				Requests  int `json:"requests"`
+				CacheHits int `json:"cache_hits"`
+			} `json:"credits"`
+		}
+		if err := json.Unmarshal([]byte(body), &got); err != nil || status != http.StatusOK || got.Credits == nil {
+			t.Fatalf("GET /status: status = %d, body = %s, want credits", status, body)
+		}
+		if got.Credits.PerMinute != 590 {
+			t.Errorf("GET /status: per_minute = %d, want 590", got.Credits.PerMinute)
+		}
+		return got.Credits.Requests, got.Credits.CacheHits
+	}
+
+	// The symbol the API does not know yields nothing; AAPL still reports.
+	id := create(`["NOPE", "AAPL"]`)
+	const want = `{"alerts":[` +
+		`{"symbol":"AAPL","triggered_at":"2024-03-05","values":{"price":355.63}},` +
+		`{"symbol":"AAPL","triggered_at":"2024-03-07","values":{"price":356.5}}]}`
+	if status, body := call(a, http.MethodGet, "/users/u1/rules/"+id+"/backtest?days=3", ""); status != http.StatusOK || body != want {
+		t.Fatalf("backtest: status = %d, body = %s, want 200 %s", status, body, want)
+	}
+	if requests, _ := credits(); requests != 2 || len(rest.Requests()) != 2 {
+		t.Errorf("after the first backtest: %d requests counted, %d received, want 2 and 2", requests, len(rest.Requests()))
+	}
+	for _, r := range rest.Requests() {
+		if r.Auth != "apikey "+key || strings.Contains(r.URL, key) {
+			t.Errorf("request %s with Authorization %q: the key belongs in the header only", r.URL, r.Auth)
+		}
+		if r.Query.Get("interval") != "1day" || r.Query.Get("outputsize") != "60" {
+			t.Errorf("request %s: want interval 1day and outputsize 60", r.URL)
+		}
+	}
+
+	// Another window of the same rule, and the rule itself, read the same
+	// series: no further credit is spent, also not for the unknown symbol.
+	const wantOne = `{"alerts":[{"symbol":"AAPL","triggered_at":"2024-03-07","values":{"price":356.5}}]}`
+	if status, body := call(a, http.MethodGet, "/users/u1/rules/"+id+"/backtest?days=1", ""); status != http.StatusOK || body != wantOne {
+		t.Errorf("backtest with days=1: status = %d, body = %s, want 200 %s", status, body, wantOne)
+	}
+	if status, body := call(a, http.MethodGet, "/users/u1/rules/"+id+"/backtest", ""); status != http.StatusOK || body != want {
+		t.Errorf("backtest without days: status = %d, body = %s, want 200 %s", status, body, want)
+	}
+	if requests, hits := credits(); requests != 2 || hits != 4 || len(rest.Requests()) != 2 {
+		t.Errorf("after three backtests: %d requests counted, %d cache hits, %d received; want 2, 4 and 2",
+			requests, hits, len(rest.Requests()))
+	}
+
+	// A failing symbol fails the whole backtest; the answer names the symbol
+	// and the cause, and neither it nor the log gives the key away.
+	down := create(`["AAPL", "DOWN"]`)
+	status, body := call(a, http.MethodGet, "/users/u1/rules/"+down+"/backtest?days=3", "")
+	if status != http.StatusBadGateway || !strings.HasPrefix(body, `{"error":"twelve data: DOWN: daily closes: `) || !strings.Contains(body, "API error 500") {
+		t.Errorf("backtest with a failing symbol: status = %d, body = %s, want 502 naming DOWN and the API error", status, body)
+	}
+	if strings.Contains(body, key) || strings.Contains(logs.String(), key) {
+		t.Errorf("the API key leaked:\nbody %s\nlog %s", body, logs.String())
+	}
+
+	// A parameter the API rejects is the rule's mistake: a 400 with the
+	// API's reason, asked again the next time because the rule may have
+	// been right and the API wrong.
+	rest.Set("/rsi", "AAPL", tdtest.Answer{Status: http.StatusBadRequest,
+		Body: `{"code":400,"message":"One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1).","status":"error"}`})
+	status, body = call(a, http.MethodPost, "/users/u1/rules",
+		`{"symbols": ["AAPL"], "condition": {"left": {"indicator": {"name": "rsi", "interval": "1day", "time_period": -5}}, "op": "lt", "right": {"value": 30}}}`)
+	var created struct {
+		RuleID string `json:"rule_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+		t.Fatalf("POST rule with a parameter only the API can judge: status = %d, body = %s, want 201", status, body)
+	}
+	before := len(rest.Requests())
+	const wantRejected = `{"error":"twelve data rejected the request: One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1)."}`
+	for range 2 {
+		if status, body := call(a, http.MethodGet, "/users/u1/rules/"+created.RuleID+"/backtest", ""); status != http.StatusBadRequest || body != wantRejected {
+			t.Errorf("backtest with a rejected parameter: status = %d, body = %s, want 400 %s", status, body, wantRejected)
+		}
+	}
+	if got := len(rest.Requests()) - before; got != 2 {
+		t.Errorf("%d requests for two backtests with a rejected parameter, want 2: a rejection is not cached", got)
+	}
+}
+
+// Without a key there is no REST client: the backtest says so, the status
+// endpoint has no credits, and everything else works.
+func TestBacktestWithoutKey(t *testing.T) {
+	a := newApp(t, t.TempDir())
+	status, body := call(a, http.MethodPost, "/users/u1/rules",
+		`{"symbols": ["AAPL"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1}}}`)
+	var created struct {
+		RuleID string `json:"rule_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+		t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
+	}
+	status, body = call(a, http.MethodGet, "/users/u1/rules/"+created.RuleID+"/backtest?days=30", "")
+	if want := `{"error":"TWELVEDATA_API_KEY is not configured"}`; status != http.StatusServiceUnavailable || body != want {
+		t.Errorf("backtest without a key: status = %d, body = %s, want 503 %s", status, body, want)
+	}
+	if status, body := call(a, http.MethodGet, "/status", ""); status != http.StatusOK || !strings.HasSuffix(body, `,"credits":null}`) {
+		t.Errorf("GET /status without a key: status = %d, body = %s, want credits null", status, body)
+	}
+}
+
+// The cache only saves credits. A cache.db that cannot be opened must not
+// keep the engine from starting: it is replaced by an empty one, and if it
+// cannot be replaced the engine runs without a cache.
+func TestDamagedCache(t *testing.T) {
+	const series = `{"meta":{"symbol":"AAPL","interval":"1day","type":"Common Stock"},"values":[
+		{"datetime":"2024-03-05","close":"356"},{"datetime":"2024-03-04","close":"350"}],"status":"ok"}`
+	const want = `{"alerts":[{"symbol":"AAPL","triggered_at":"2024-03-05","values":{"price":356}}]}`
+
+	tests := []struct {
+		name string
+		// damage makes <dir>/cache.db unusable.
+		damage       func(t *testing.T, path string)
+		wantLog      string
+		wantRequests int // for two backtests of the same rule
+	}{
+		{
+			name: "random bytes: replaced by an empty cache",
+			damage: func(t *testing.T, path string) {
+				garbage := make([]byte, 8192)
+				if _, err := rand.Read(garbage); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, garbage, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog:      `level=WARN msg="Twelve Data cache cannot be opened; deleting it and starting an empty one"`,
+			wantRequests: 1,
+		},
+		{
+			name: "cannot be deleted: no cache",
+			damage: func(t *testing.T, path string) {
+				// A directory that is not empty can be neither opened as a
+				// database nor removed like a file.
+				if err := os.MkdirAll(filepath.Join(path, "in the way"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog:      `level=ERROR msg="Twelve Data cache cannot be deleted; running without a cache, every call costs a credit"`,
+			wantRequests: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rest := tdtest.NewREST(nil)
+			t.Cleanup(rest.Close)
+			rest.Set("/time_series", "AAPL", tdtest.Answer{Body: series})
+			dir := t.TempDir()
+			tt.damage(t, filepath.Join(dir, "cache.db"))
+
+			logs := &logBuffer{}
+			cfg := config.Config{DataDir: dir, TwelveDataAPIKey: "k", CreditsPerMinute: 590}
+			a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL())
+			if err != nil {
+				t.Fatalf("newWithTwelveData error: %v", err)
+			}
+			runApp(t, a)
+			if !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log has no line %s:\n%s", tt.wantLog, logs.String())
+			}
+
+			status, body := call(a, http.MethodPost, "/users/u1/rules",
+				`{"symbols": ["AAPL"], "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 355}}}`)
+			var created struct {
+				RuleID string `json:"rule_id"`
+			}
+			if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+				t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
+			}
+			for range 2 {
+				if status, body := call(a, http.MethodGet, "/users/u1/rules/"+created.RuleID+"/backtest?days=1", ""); status != http.StatusOK || body != want {
+					t.Errorf("backtest: status = %d, body = %s, want 200 %s", status, body, want)
+				}
+			}
+			if got := len(rest.Requests()); got != tt.wantRequests {
+				t.Errorf("%d requests for two backtests, want %d", got, tt.wantRequests)
 			}
 		})
 	}

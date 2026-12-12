@@ -2,6 +2,7 @@
 /bin/
 
 # local state
+/.claude/
 /data/
 *.db
 *.db-shm

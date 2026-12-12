@@ -1,0 +1,1 @@
+{"code":400,"message":"One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1). Please increase this value.","status":"error","meta":{"symbol":"AAPL","interval":"1day","exchange":""}}

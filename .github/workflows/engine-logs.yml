@@ -1,0 +1,42 @@
+name: engine-logs
+
+# Prints the deployed engine's recent log lines and the Fly machine's event
+# history, to diagnose the engine without shell access. Started by hand only.
+# The engine never logs the API key; request lines are left out by default.
+on:
+  workflow_dispatch:
+    inputs:
+      lines:
+        description: How many of the most recent log lines to print
+        default: "300"
+      requests:
+        description: Include the per-request log lines (true or false)
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  logs:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP: td-hk-2026
+      LINES: ${{ inputs.lines }}
+      REQUESTS: ${{ inputs.requests }}
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: machine state and events
+        run: |
+          flyctl machine list --app "$FLY_APP"
+          for id in $(flyctl machine list --app "$FLY_APP" --json | jq -r '.[].id'); do
+            flyctl machine status "$id" --app "$FLY_APP"
+          done
+      - name: recent engine logs
+        run: |
+          case "$LINES" in ''|*[!0-9]*) LINES=300 ;; esac
+          if [ "$REQUESTS" = "true" ]; then
+            flyctl logs --app "$FLY_APP" --no-tail | tail -n "$LINES"
+          else
+            flyctl logs --app "$FLY_APP" --no-tail | grep -v '"msg":"request"' | tail -n "$LINES"
+          fi

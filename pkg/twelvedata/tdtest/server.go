@@ -1,8 +1,8 @@
-// Package tdtest holds a fake Twelve Data price WebSocket for tests of the
-// stream client and of what is built on it. It speaks the documented
-// protocol and can be told to fail the way the real server can: refuse the
-// handshake, refuse symbols, drop the connection, go silent. Production code
-// does not import it.
+// Package tdtest holds fakes of Twelve Data for tests of the clients and of
+// what is built on them: a price WebSocket (this file), a REST API and a
+// clock. The WebSocket speaks the documented protocol and can be told to fail
+// the way the real server can: refuse the handshake, refuse symbols, drop the
+// connection, go silent. Production code does not import it.
 package tdtest
 
 import (

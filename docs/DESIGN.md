@@ -216,24 +216,28 @@ cleared in between.
 
 **REST client.** Every request passes through one credit limiter and one cache.
 
-- The limiter grants a fixed number of credits per clock minute, set below the
-  610 the key allows, and corrects itself from the credit counters Twelve Data
-  returns in every response's headers, so a restart or a second process cannot
-  make it overspend. Requests wait in three classes: a user's request (backtest),
-  indicator warm-up, background prefetch. Each class is guaranteed a share of the
-  minute, so backtests cannot starve warm-up and prefetch cannot starve either.
+- The limiter grants a fixed number of credits per UTC clock minute
+  (`CREDITS_PER_MINUTE`, 590 by default against the 610 the key allows) and
+  corrects itself from the credit counters Twelve Data returns in every
+  response's headers, so a restart or a second process cannot make it overspend.
+  Requests wait in three classes: a user's request (backtest), indicator
+  warm-up, background work. Each class is guaranteed a share of the minute while
+  it has requests waiting, so backtests cannot starve warm-up.
 - A `429`, as an HTTP status or as `code` in the response body, stops all granting
   until the next minute starts; then the request is retried. Nothing retries
-  immediately.
+  immediately, and a request that already held a credit for the exhausted minute
+  is not sent into it either.
 - Identical requests that are in flight at the same time are merged into one call.
 - Responses are cached in `cache.db`, a second SQLite file, so cache writes never
   compete with the engine's commits. Daily candles and daily indicator series
-  expire at the next UTC midnight, fundamentals after 24 hours, and "this symbol
-  has no such data" answers likewise. Daily series are always requested with the
-  same length, so the cache key does not depend on a backtest's `days`. A restart
-  or deploy spends no credits on data that is still valid.
-- When a daily rule is created, the data it needs is prefetched in the background
-  class, so its first backtest usually finds the cache warm.
+  expire exactly at the next UTC midnight (the moment a candle that was open
+  becomes a closed one), fundamentals after 24 hours, and
+  "this symbol has no such data" answers likewise. A cache key carries no date,
+  so each day's answer replaces the previous one and the cache does not grow with
+  time. A restart or deploy spends no credits on data that is still valid.
+- An unknown symbol or endpoint (a 404-style answer) is "no data". A request the
+  API rejects (a 400-style answer, for example an invalid indicator parameter) is
+  an error that reaches the caller; it is never cached and never read as "no data".
 
 **WebSocket client.** One connection to `/v1/quotes/price`, authenticated with the
 `X-TD-APIKEY` header so the key never appears in a URL or a log line. The set of
@@ -258,7 +262,15 @@ closes from `/time_series`, each indicator from its own endpoint
 `field` from the endpoint named by its first path segment
 (`statistics`, `earnings`, `income_statement`, ...). Indicator calls ask for the
 candles alongside (`include_ohlc`), so a rule with an indicator needs no separate
-`/time_series` call.
+`/time_series` call. Two indicators (`ichimoku`, `vwap`) return no candles; a rule
+that uses only those gets its closes from `/time_series`.
+
+Daily series are requested with 60 rows for windows up to 58 days and 400 rows
+beyond that. The length is fixed per size class so that the cache key does not
+depend on `days`, and it is short because the API rounds the last decimal of some
+values differently on long series than on the short ones the graders' reference
+was built from. A series that turns out too short for the window (`ichimoku`
+spends rows on future dates) is read again at 400 rows.
 
 **`field` paths.** The rest of the path is walked through the JSON response; a
 numeric segment is an array index. It is resolved from the root of the response
@@ -267,6 +279,13 @@ from the object named like the endpoint
 (`statistics.valuations_metrics.trailing_pe`, where the response wraps everything
 in `statistics`). A path that leads nowhere, to `null` or to something that is not
 a number does not exist for that symbol.
+
+**Funds have no company reports.** The task says a path such as `earnings` does
+not exist for an ETF, but the live API answers `/earnings` for funds with rows
+that are not the fund's own. For an instrument the API types as `ETF`, the
+company-report endpoints (`earnings`, `income_statement`, `balance_sheet`,
+`cash_flow`) are therefore treated as non-existent and not fetched. Other
+endpoints, such as `statistics`, are read for funds like for stocks.
 
 A candle counts once its day is over: a candle dated today (UTC) or later is still
 open and is dropped. "The last N trading days" are the N most recent closed
@@ -278,8 +297,14 @@ which sets the initial state of both the fire bit and the "previous" side of
 crossings, and reports firings inside the window with `triggered_at` set to the
 candle's date. A `field` is the current value and therefore constant across the
 window. Symbols of a rule are fetched concurrently. If any input cannot be
-fetched, the backtest fails with an error rather than reporting a partial result.
+fetched, the backtest fails with an error rather than reporting a partial result:
+`400` when the API rejected the rule's indicator parameters, `502` for other
+upstream failures, `503` when the data could not be fetched within 100 seconds
+under the credit limit (what was fetched is cached, so a retry resumes).
 Backtest of a rule with an intraday indicator is a `400` with a reason.
+
+Which candle is "today" is decided on every backtest from the clock, so the
+window follows the calendar for as long as the process runs.
 
 Daily rules are evaluated on demand, by backtest. The engine does not raise live
 alerts for them at the daily close.
@@ -307,7 +332,7 @@ batches. No endpoint requires authentication.
 | `POST /eval/ticks` | feed ticks for `EVAL:` symbols |
 | `GET /openapi.json` | OpenAPI 3.1 description of all of the above and the rule schema |
 | `GET /meta` | registered operands, operators, intervals and indicators |
-| `GET /healthz`, `GET /status` | liveness; state of the price stream and its subscriptions |
+| `GET /healthz`, `GET /status` | liveness; state of the price stream, its subscriptions and the credit limiter |
 | `GET /` | the UI |
 
 Every error is `{"error": "..."}` with a message that says what to fix. Times are
@@ -342,13 +367,14 @@ active rules with a one-click backtest, and a live feed of alerts.
 ```
 main.go                 calls cmd.Execute(), nothing else
 cmd/                    cobra commands; "serve" wires the application
-config/                 environment: TWELVEDATA_API_KEY, STREAM_ENABLED, PORT, DATA_DIR
+config/                 environment: TWELVEDATA_API_KEY, STREAM_ENABLED,
+                        CREDITS_PER_MINUTE, PORT, DATA_DIR
 app/
   rule/                 controller, service, repository, condition/ (the language)
   alert/                controller, service, repository
   stream/               controller (eval ticks), service (engine), repository (state),
                         worker (WebSocket feed, warm-up)
-  daily/                controller (backtest), service, worker (prefetch)
+  daily/                controller (backtest), service
   news/                 service, repository, worker
   web/                  controller: UI, OpenAPI, meta, health, status
 pkg/

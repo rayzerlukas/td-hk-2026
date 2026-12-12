@@ -1,0 +1,1 @@
+{"meta":{"symbol":"EUR/USD","interval":"5min","currency_base":"Euro","currency_quote":"US Dollar","type":"Physical Currency"},"values":[{"datetime":"2026-12-12 09:00:00","open":"1.07834","high":"1.07839","low":"1.07833","close":"1.07833"},{"datetime":"2026-12-12 08:55:00","open":"1.07842","high":"1.07842","low":"1.07832","close":"1.07834"}],"status":"ok"}
