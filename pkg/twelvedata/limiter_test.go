@@ -186,6 +186,7 @@ func TestLimiterFIFOWithinAClass(t *testing.T) {
 		g.wait(Warmup, fmt.Sprintf("w%d", i))
 	}
 	for minute := range 4 {
+		eventually(t, "every waiter waits for the next minute", func() bool { return clock.Waiting() == 4-minute })
 		clock.Advance(time.Minute)
 		eventually(t, "one more grant", func() bool { return len(g.grants()) == minute+1 })
 	}

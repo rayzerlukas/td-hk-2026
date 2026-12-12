@@ -46,6 +46,15 @@ func (c *Clock) After(d time.Duration) <-chan time.Time {
 	return ch
 }
 
+// Waiting returns the number of timers that have not fired yet. A test that
+// moves the clock while a goroutine is between reading it and calling After
+// leaves that goroutine a whole step behind, so it waits for the timers first.
+func (c *Clock) Waiting() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
 // Advance moves the clock forward by d and fires every timer that is due.
 func (c *Clock) Advance(d time.Duration) {
 	c.mu.Lock()
