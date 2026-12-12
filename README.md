@@ -16,4 +16,12 @@ make check              # gofmt, golangci-lint, go test -race
 
 ## Status
 
-Work in progress. This section will list the completed levels.
+Deployed at https://td-hk-2026.fly.dev. Levels verified on the deployed build with
+the organisers' public evals:
+
+| Level | State |
+| --- | --- |
+| 2 Stream | passes: `validation` 8/8, `crud` 5/5, `stream` 9/9 |
+| 3 Restart | passes: `restart` 3/3 after `kill -9` of the engine process |
+
+The other levels are in progress.
