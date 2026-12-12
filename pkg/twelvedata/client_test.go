@@ -84,7 +84,7 @@ func sameRows(a, b []IndicatorRow) bool {
 		return false
 	}
 	for i := range a {
-		if !a[i].Time.Equal(b[i].Time) || a[i].Close != b[i].Close || !maps.Equal(a[i].Values, b[i].Values) {
+		if !a[i].Time.Equal(b[i].Time) || a[i].Close != b[i].Close || a[i].HasClose != b[i].HasClose || !maps.Equal(a[i].Values, b[i].Values) {
 			return false
 		}
 	}
@@ -171,9 +171,9 @@ func TestClientParsesIndicators(t *testing.T) {
 			indicator: "rsi", symbol: "ETH/USD", ivl: "1day", params: []Param{{"time_period", "14"}}, outputsize: 3,
 			wantRequest: "/rsi?include_ohlc=true&interval=1day&outputsize=3&symbol=ETH%2FUSD&time_period=14",
 			want: []IndicatorRow{
-				{dec(10), map[string]float64{"rsi": 33.54407}, 1449.36},
-				{dec(11), map[string]float64{"rsi": 33.57529}, 1449.66},
-				{dec(12), map[string]float64{"rsi": 34.90899}, 1461.81},
+				{dec(10), map[string]float64{"rsi": 33.54407}, 1449.36, true},
+				{dec(11), map[string]float64{"rsi": 33.57529}, 1449.66, true},
+				{dec(12), map[string]float64{"rsi": 34.90899}, 1461.81, true},
 			},
 		},
 		{
@@ -181,8 +181,8 @@ func TestClientParsesIndicators(t *testing.T) {
 			indicator: "macd", symbol: "EUR/USD", ivl: "1day", outputsize: 2,
 			wantRequest: "/macd?include_ohlc=true&interval=1day&outputsize=2&symbol=EUR%2FUSD",
 			want: []IndicatorRow{
-				{dec(11), map[string]float64{"macd": -0.0061874787, "macd_signal": -0.0061794508, "macd_hist": -0.0000080278274}, 1.07826},
-				{dec(12), map[string]float64{"macd": -0.0062337638, "macd_signal": -0.0061903134, "macd_hist": -0.000043450372}, 1.07839},
+				{dec(11), map[string]float64{"macd": -0.0061874787, "macd_signal": -0.0061794508, "macd_hist": -0.0000080278274}, 1.07826, true},
+				{dec(12), map[string]float64{"macd": -0.0062337638, "macd_signal": -0.0061903134, "macd_hist": -0.000043450372}, 1.07839, true},
 			},
 		},
 		{
@@ -190,8 +190,8 @@ func TestClientParsesIndicators(t *testing.T) {
 			indicator: "bbands", symbol: "EUR/USD", ivl: "5min", outputsize: 2,
 			wantRequest: "/bbands?include_ohlc=true&interval=5min&outputsize=2&symbol=EUR%2FUSD&timezone=UTC",
 			want: []IndicatorRow{
-				{utc(2026, 12, 12, 11, 20), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078164}, 1.07851},
-				{utc(2026, 12, 12, 11, 25), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078165}, 1.07839},
+				{utc(2026, 12, 12, 11, 20), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078164}, 1.07851, true},
+				{utc(2026, 12, 12, 11, 25), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078165}, 1.07839, true},
 			},
 		},
 		{
@@ -201,8 +201,24 @@ func TestClientParsesIndicators(t *testing.T) {
 			indicator: "ichimoku", symbol: "X", ivl: "1day", outputsize: 2,
 			wantRequest: "/ichimoku?include_ohlc=true&interval=1day&outputsize=2&symbol=X",
 			want: []IndicatorRow{
-				{dec(11), map[string]float64{"tenkan_sen": 2}, 1.5},
-				{utc(2027, 1, 8, 0, 0), map[string]float64{"senkou_span_a": 3.5}, 1},
+				{dec(11), map[string]float64{"tenkan_sen": 2}, 1.5, true},
+				{utc(2027, 1, 8, 0, 0), map[string]float64{"senkou_span_a": 3.5}, 1, true},
+			},
+		},
+		{
+			// ichimoku and vwap ignore include_ohlc: this is ichimoku's real
+			// shape, cut to four rows.
+			name: "rows without a candle are kept; a row without a readable datetime is not",
+			body: `{"values":[{"datetime":"2027-01-19","senkou_span_a":"347.95750","senkou_span_b":"343.079987"},` +
+				`{"datetime":"2026-12-11","tenkan_sen":"346.42500","kijun_sen":"349.48999","senkou_span_a":"339.91499","senkou_span_b":"331.35500","chikou_span":"338.64999"},` +
+				`{"datetime":"soon","kijun_sen":"1"},{"kijun_sen":"2"},` +
+				`{"datetime":"2026-12-10","tenkan_sen":"350.15500","kijun_sen":"349.56499","close":"n/a"}],"status":"ok"}`,
+			indicator: "ichimoku", symbol: "AAPL", ivl: "1day", outputsize: 4,
+			wantRequest: "/ichimoku?include_ohlc=true&interval=1day&outputsize=4&symbol=AAPL",
+			want: []IndicatorRow{
+				{dec(10), map[string]float64{"tenkan_sen": 350.155, "kijun_sen": 349.56499}, 0, false},
+				{dec(11), map[string]float64{"tenkan_sen": 346.425, "kijun_sen": 349.48999, "senkou_span_a": 339.91499, "senkou_span_b": 331.355, "chikou_span": 338.64999}, 0, false},
+				{utc(2027, 1, 19, 0, 0), map[string]float64{"senkou_span_a": 347.9575, "senkou_span_b": 343.079987}, 0, false},
 			},
 		},
 	}
@@ -468,13 +484,13 @@ func TestClientErrorAnswers(t *testing.T) {
 	}{
 		{"HTTP 404 unknown symbol", tdtest.Answer{Status: 404, Body: readTestdata(t, "bad_sym.json")}, true, 0},
 		{"HTTP 404 plain text", tdtest.Answer{Status: 404, Body: readTestdata(t, "bad_ind.json")}, true, 0},
-		{"HTTP 400", tdtest.Answer{Status: 400, Body: body(400)}, true, 0},
+		{"HTTP 400 rejected parameter", tdtest.Answer{Status: 400, Body: readTestdata(t, "bad_param.json")}, false, 400},
 		{"HTTP 401", tdtest.Answer{Status: 401, Body: body(401)}, false, 401},
 		{"HTTP 403", tdtest.Answer{Status: 403, Body: body(403)}, false, 403},
 		{"HTTP 500", tdtest.Answer{Status: 500, Body: body(500)}, false, 500},
 		{"HTTP 503 plain text", tdtest.Answer{Status: 503, Body: "<html>" + strings.Repeat("unavailable ", 100) + "</html>"}, false, 503},
 		{"body 404 with HTTP 200", tdtest.Answer{Body: body(404)}, true, 0},
-		{"body 400 with HTTP 200", tdtest.Answer{Body: body(400)}, true, 0},
+		{"body 400 with HTTP 200", tdtest.Answer{Body: body(400)}, false, 400},
 		{"body 401 with HTTP 200", tdtest.Answer{Body: body(401)}, false, 401},
 		{"body 403 with HTTP 200", tdtest.Answer{Body: body(403)}, false, 403},
 		{"body 500 with HTTP 200", tdtest.Answer{Body: body(500)}, false, 500},
@@ -525,6 +541,64 @@ func TestClientErrorAnswers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A 400 means two different things. On a series the API rejected a parameter:
+// the caller is told, with the API's own words, and asked again next time. On
+// a document the symbol has no such fundamentals, which is an answer to keep.
+func TestClientBadRequest(t *testing.T) {
+	ctx := context.Background()
+	rejected := tdtest.Answer{Status: 400, Body: readTestdata(t, "bad_param.json")}
+	const message = "One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1). Please increase this value."
+
+	wantRejected := func(t *testing.T, err error) {
+		t.Helper()
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != 400 || apiErr.Message != message {
+			t.Fatalf("err = %v, want *APIError 400 with the API's message", err)
+		}
+		if errors.Is(err, ErrNoData) {
+			t.Errorf("err = %v reads as ErrNoData", err)
+		}
+	}
+
+	t.Run("indicator", func(t *testing.T) {
+		f := newClientFixture(t, 100, openTestCache(t, t.TempDir()))
+		f.api.Set("/rsi", "AAPL", rejected)
+		for range 2 {
+			_, err := f.client.Indicator(ctx, Interactive, "rsi", "AAPL", "1day", []Param{{"time_period", "-5"}}, 60)
+			wantRejected(t, err)
+		}
+		if f.requests() != 2 {
+			t.Errorf("%d requests, want 2: a rejection is not cached", f.requests())
+		}
+		if s := f.client.Stats(); s.Errors != 2 || s.NoData != 0 {
+			t.Errorf("stats = %+v, want 2 errors and no no-data answers", s)
+		}
+	})
+
+	t.Run("time series", func(t *testing.T) {
+		f := newClientFixture(t, 100, openTestCache(t, t.TempDir()))
+		f.api.Set("/time_series", "AAPL", rejected)
+		_, err := f.client.TimeSeries(ctx, Interactive, "AAPL", "1day", 60)
+		wantRejected(t, err)
+	})
+
+	t.Run("document", func(t *testing.T) {
+		f := newClientFixture(t, 100, openTestCache(t, t.TempDir()))
+		f.api.Set("/earnings", "EUR/USD", tdtest.Answer{Status: 400, Body: `{"code":400,"message":"no earnings for this symbol","status":"error"}`})
+		for range 2 {
+			if _, err := f.client.Document(ctx, Interactive, "earnings", "EUR/USD"); !errors.Is(err, ErrNoData) {
+				t.Fatalf("err = %v, want ErrNoData", err)
+			}
+		}
+		if f.requests() != 1 {
+			t.Errorf("%d requests, want 1: the answer is cached", f.requests())
+		}
+		if s := f.client.Stats(); s.Errors != 0 || s.NoData != 1 {
+			t.Errorf("stats = %+v, want 1 no-data answer and no errors", s)
+		}
+	})
 }
 
 // TestClientWaitsOutA429 checks that a 429 stops all requests until one

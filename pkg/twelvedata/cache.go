@@ -21,14 +21,18 @@ type Cache interface {
 const cacheFile = "cache.db"
 
 // cacheMigrations is the schema history of cache.db; entries are only appended.
+//
+// Expired rows are never deleted, and need not be: a key is the request
+// itself and carries no date, so tomorrow's answer to the same request
+// overwrites today's. The table is bounded by the number of distinct
+// requests the engine makes, not by how long it runs.
 var cacheMigrations = []string{
 	`CREATE TABLE responses (
 		key        TEXT PRIMARY KEY, -- endpoint and sorted query, never the key
 		status     INTEGER NOT NULL, -- 200, or the 400/404 of a "no such data" answer
 		body       BLOB NOT NULL,
 		expires_at INTEGER NOT NULL  -- unix nanoseconds
-	) WITHOUT ROWID;
-	CREATE INDEX responses_by_expiry ON responses (expires_at);`,
+	) WITHOUT ROWID;`,
 }
 
 // SQLiteCache is the Cache in <dir>/cache.db.
@@ -85,21 +89,4 @@ func (c *SQLiteCache) Put(ctx context.Context, key string, body []byte, status i
 		return fmt.Errorf("write cache: %w", err)
 	}
 	return nil
-}
-
-// Prune deletes expired entries.
-func (c *SQLiteCache) Prune(ctx context.Context, now time.Time) (int64, error) {
-	var deleted int64
-	err := c.db.Update(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM responses WHERE expires_at <= ?`, storage.ToUnixNano(now))
-		if err != nil {
-			return err
-		}
-		deleted, err = res.RowsAffected()
-		return err
-	})
-	if err != nil {
-		return 0, fmt.Errorf("prune cache: %w", err)
-	}
-	return deleted, nil
 }

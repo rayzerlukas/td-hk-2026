@@ -41,11 +41,13 @@ const (
 	documentTTL = 24 * time.Hour
 )
 
-// ErrNoData means the API has no such data for this symbol or no such endpoint
-// (a 400/404-style answer). Callers treat it as "does not exist", not as a failure.
+// ErrNoData means the API has no such data: an unknown symbol or endpoint (a
+// 404-style answer), or fundamentals a symbol does not have. Callers treat it
+// as "does not exist", not as a failure.
 var ErrNoData = errors.New("twelvedata: no data")
 
-// APIError is any other error answer from the API.
+// APIError is any other error answer from the API. Code 400 on a series
+// means the API rejected a parameter of the request; Message says which.
 type APIError struct {
 	Code    int
 	Message string
@@ -104,6 +106,10 @@ type IndicatorRow struct {
 	Time   time.Time
 	Values map[string]float64 // by output name, e.g. "rsi", "macd_signal"
 	Close  float64            // candle close of the same row (include_ohlc)
+	// HasClose is false when the row came without its candle: a few
+	// indicators (ichimoku, vwap) ignore include_ohlc, and rows an indicator
+	// projects into the future have no candle yet. Close is zero then.
+	HasClose bool
 }
 
 // Param is one indicator parameter passed through to the API.
@@ -115,7 +121,7 @@ type ClientStats struct {
 	CacheHits   int64 // calls answered from the cache
 	Merged      int64 // calls that joined an identical request already in flight
 	NoData      int64 // "no such data" answers received from the API
-	Errors      int64 // calls that failed: network, 5xx, 401/403, unreadable answers
+	Errors      int64 // calls that failed: network, 5xx, 401/403, rejected parameters, unreadable answers
 	RateLimited int64 // 429 answers
 	Limiter     LimiterStats
 }
@@ -161,6 +167,12 @@ type request struct {
 	endpoint string // "/time_series"
 	params   url.Values
 	expires  time.Time // zero: never cached
+	// badRequestIsNoData says what a 400-style answer means. For a document
+	// it is one of the ways the API says a symbol has no such fundamentals.
+	// For a series it is a parameter the API rejects, which whoever wrote
+	// the parameter has to be told; reading it as "no data" would turn a
+	// mistyped rule into one that silently never fires.
+	badRequestIsNoData bool
 	// check rejects a success answer that cannot be used, so it is not cached.
 	check func(body []byte) error
 }
@@ -211,7 +223,8 @@ func (c *Client) TimeSeries(ctx context.Context, class Class, symbol, interval s
 	return fetch(ctx, c, class, r, parseBars)
 }
 
-// Indicator returns up to outputsize rows of the indicator, oldest first, each with the candle close.
+// Indicator returns up to outputsize rows of the indicator, oldest first,
+// each with the candle close where the API sends one (see IndicatorRow.HasClose).
 func (c *Client) Indicator(ctx context.Context, class Class, name, symbol, interval string, params []Param, outputsize int) ([]IndicatorRow, error) {
 	if !endpointName.MatchString(name) {
 		return nil, ErrNoData
@@ -234,9 +247,10 @@ func (c *Client) Document(ctx context.Context, class Class, endpoint, symbol str
 		return nil, ErrNoData
 	}
 	r := request{
-		endpoint: "/" + endpoint,
-		params:   url.Values{"symbol": {symbol}},
-		expires:  c.now().Add(documentTTL),
+		endpoint:           "/" + endpoint,
+		params:             url.Values{"symbol": {symbol}},
+		expires:            c.now().Add(documentTTL),
+		badRequestIsNoData: true,
 	}
 	return fetch(ctx, c, class, r, parseDocument)
 }
@@ -369,8 +383,9 @@ func (c *Client) fetchAPI(cl *call, key string, r request) ([]byte, error) {
 		}
 
 		code, message := answerCode(status, body)
-		switch code {
-		case http.StatusOK:
+		noData := code == http.StatusNotFound || (code == http.StatusBadRequest && r.badRequestIsNoData)
+		switch {
+		case code == http.StatusOK:
 			if err := r.check(body); err != nil {
 				c.failed.Add(1)
 				err = fmt.Errorf("twelvedata: request %s: unreadable answer: %w", key, err)
@@ -379,12 +394,12 @@ func (c *Client) fetchAPI(cl *call, key string, r request) ([]byte, error) {
 			}
 			c.store(cl.ctx, key, body, code, r.expires)
 			return body, nil
-		case http.StatusTooManyRequests:
+		case code == http.StatusTooManyRequests:
 			// Another try in this minute would be refused too: wait for the next.
 			c.rateLimited.Add(1)
 			c.limiter.Exhausted()
 			c.log.Warn("twelvedata credits used up; waiting for the next minute", "request", key)
-		case http.StatusBadRequest, http.StatusNotFound:
+		case noData:
 			c.noData.Add(1)
 			c.log.Debug("twelvedata has no such data", "request", key, "code", code)
 			c.store(cl.ctx, key, body, code, r.expires)
@@ -604,10 +619,9 @@ func parseIndicatorRows(body []byte) ([]IndicatorRow, error) {
 		if !ok {
 			continue
 		}
-		closePrice, ok := number(row["close"])
-		if !ok {
-			continue
-		}
+		// A row without a candle is kept: its values are still the
+		// indicator's values for that date.
+		closePrice, hasClose := number(row["close"])
 		values := make(map[string]float64, len(row))
 		for name, raw := range row {
 			if candleKeys[name] {
@@ -618,7 +632,7 @@ func parseIndicatorRows(body []byte) ([]IndicatorRow, error) {
 				values[name] = v
 			}
 		}
-		out = append(out, IndicatorRow{Time: t, Values: values, Close: closePrice})
+		out = append(out, IndicatorRow{Time: t, Values: values, Close: closePrice, HasClose: hasClose})
 	}
 	slices.SortStableFunc(out, func(a, b IndicatorRow) int { return a.Time.Compare(b.Time) })
 	return out, nil

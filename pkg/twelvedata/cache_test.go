@@ -78,15 +78,4 @@ func TestSQLiteCache(t *testing.T) {
 	if _, _, ok, _ := c.Get(ctx, "/a?symbol=Y", minute0); !ok {
 		t.Error("entry lost across reopening")
 	}
-
-	deleted, err := c.Prune(ctx, expires)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if deleted != 1 {
-		t.Errorf("Prune deleted %d, want 1 (the expired no-data entry)", deleted)
-	}
-	if _, _, ok, _ := c.Get(ctx, "/a?symbol=X", expires); !ok {
-		t.Error("Prune deleted an entry that had not expired")
-	}
 }
