@@ -126,13 +126,16 @@ function renderStatus() {
     const tick = stream.last_event ? `last tick ${formatAgo(parseTime(stream.last_event))}` : 'no tick yet';
     const refused = stream.refused.length > 0 ? ` · ${stream.refused.length} refused` : '';
     const symbols = `${stream.subscribed.length} ${stream.subscribed.length === 1 ? 'symbol' : 'symbols'}`;
+    const warming = lastStatus.series ? lastStatus.series.warming : 0;
+    const loading = warming > 0 ? ` · ${warming} indicator series loading history` : '';
     const details = [
       `Connected since ${localStamp(parseTime(stream.connected_since))}`,
       stream.last_event ? `Last tick arrived ${localStamp(parseTime(stream.last_event))}` : 'No tick has arrived yet',
       `Reconnects: ${stream.reconnects}`,
       stream.refused.length > 0 ? `Refused by Twelve Data: ${stream.refused.join(', ')}` : '',
+      warming > 0 ? 'A rule on an indicator is not checked until the candle history of its series is loaded, which takes up to 70 s on 1min candles' : '',
     ];
-    setPill(streamPill, stream.refused.length > 0 ? 'warn' : 'ok', `Stream live · ${symbols} · ${tick}${refused}`,
+    setPill(streamPill, stream.refused.length > 0 ? 'warn' : 'ok', `Stream live · ${symbols} · ${tick}${refused}${loading}`,
       details.filter((line) => line !== '').join('\n'));
   }
   if (!credits) {
@@ -185,6 +188,10 @@ async function startBuilder() {
     },
     onChange: (rules) => parts.feed.setRules(rules),
   });
+  // The feed usually has its alerts before the rule language is loaded; the
+  // list of rules, which exists only now, would otherwise show every rule as
+  // never fired until the next alert.
+  parts.feed.publishStats();
   parts.builder = createBuilder({
     meta,
     getUser,

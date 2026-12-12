@@ -23,11 +23,13 @@ export function byId(id) {
   return document.getElementById(id);
 }
 
-// formatNumber keeps every digit the engine sent and groups the thousands:
-// 1.0852 stays 1.0852, 48000 becomes 48,000.
+// formatNumber groups the thousands and keeps ten significant digits, which
+// is every digit of a price and more than an indicator value means:
+// 1.0852 stays 1.0852, 48000 becomes 48,000, 66.745479426149 becomes
+// 66.74547943.
 export function formatNumber(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return String(value);
-  return value.toLocaleString('en-US', {maximumFractionDigits: 12});
+  return value.toLocaleString('en-US', {maximumSignificantDigits: 10});
 }
 
 // parseTime reads an RFC 3339 time of the API into milliseconds since the

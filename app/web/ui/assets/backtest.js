@@ -8,8 +8,11 @@ const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // the candle's date and the values on that day.
 export function backtestView(alerts, symbols) {
   const total = alerts.length;
+  // An EVAL: symbol has only the ticks posted for it and no daily candles,
+  // so "did not fire" would claim a result that was never computed.
+  const noHistory = (symbol) => symbol.startsWith('EVAL:');
   const headline = total === 0
-    ? 'It would not have fired.'
+    ? (symbols.length > 0 && symbols.every(noHistory) ? 'Nothing to backtest: EVAL: symbols have no daily history.' : 'It would not have fired.')
     : `It would have fired ${total === 1 ? 'once' : `${total} times`}.`;
   const order = [...new Set([...symbols, ...alerts.map((alert) => alert.symbol)])];
   return h('div', {class: 'backtest'},
@@ -19,7 +22,7 @@ export function backtestView(alerts, symbols) {
       return h('div', {class: 'backtest-symbol'},
         h('div', {class: 'backtest-symbol-head'},
           h('span', {class: 'symbol'}, symbol),
-          h('span', {class: 'muted'}, fired.length === 0 ? 'did not fire' : `${fired.length} ${fired.length === 1 ? 'firing' : 'firings'}`)),
+          h('span', {class: 'muted'}, fired.length === 0 ? (noHistory(symbol) ? 'no daily history' : 'did not fire') : `${fired.length} ${fired.length === 1 ? 'firing' : 'firings'}`)),
         fired.length === 0 ? null : h('ol', {class: 'backtest-days'}, fired.map((alert) => h('li', null,
           h('time', {class: 'backtest-date', dateTime: alert.triggered_at}, alert.triggered_at),
           h('span', {class: 'muted backtest-weekday'}, weekday(alert.triggered_at)),
