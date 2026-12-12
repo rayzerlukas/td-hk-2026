@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 )
 
 // Config is everything the engine needs to know about its surroundings.
@@ -29,7 +30,9 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Port:             8080,
 		DataDir:          "./data",
-		TwelveDataAPIKey: getenv("TWELVEDATA_API_KEY"),
+		// Trimmed: a secret pasted with a trailing newline is not a valid
+		// header value, and the stream would never connect.
+		TwelveDataAPIKey: strings.TrimSpace(getenv("TWELVEDATA_API_KEY")),
 		StreamEnabled:    true,
 		LogLevel:         slog.LevelInfo,
 	}

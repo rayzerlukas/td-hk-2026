@@ -46,6 +46,11 @@ func TestLoad(t *testing.T) {
 		},
 		{name: "stream neither on nor off", env: map[string]string{"STREAM_ENABLED": "yes"}, wantErr: true},
 		{name: "stream switch in capitals", env: map[string]string{"STREAM_ENABLED": "TRUE"}, wantErr: true},
+		{
+			name: "key with surrounding white space is trimmed",
+			env:  map[string]string{"TWELVEDATA_API_KEY": " k\n"},
+			want: Config{Port: 8080, DataDir: "./data", LogLevel: slog.LevelInfo, TwelveDataAPIKey: "k", StreamEnabled: true},
+		},
 		{name: "port not a number", env: map[string]string{"PORT": "http"}, wantErr: true},
 		{name: "port out of range", env: map[string]string{"PORT": "70000"}, wantErr: true},
 		{name: "unknown log level", env: map[string]string{"LOG_LEVEL": "loud"}, wantErr: true},
