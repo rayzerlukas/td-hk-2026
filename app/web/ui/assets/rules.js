@@ -115,8 +115,9 @@ export function createRules({meta, getUser, onDuplicate, onChange}) {
       h('div', {class: 'rule-head'},
         h('span', {
           class: `badge ${daily ? 'daily' : 'stream'}`,
-          title: daily ? 'Evaluated on closed daily candles, by backtest' : 'Checked on every tick of its symbols',
-        }, daily ? 'Daily' : 'Stream'),
+          title: daily ? 'Evaluated on closed daily candles, by backtest'
+            : kind === 'news' ? 'Fires once per news item of its symbols' : 'Checked on every tick of its symbols',
+        }, daily ? 'Daily' : kind === 'news' ? 'News' : 'Stream'),
         h('h3', {class: 'rule-name', title: `${name}\n${rule.rule_id}`}, name),
         h('div', {class: 'rule-actions'},
           backtestable ? h('button', {

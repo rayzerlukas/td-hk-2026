@@ -84,6 +84,14 @@ export const TEMPLATES = [
       ]},
     },
   },
+  {
+    label: 'Fresh news',
+    rule: {
+      name: 'AAPL publishes news',
+      symbols: ['AAPL'],
+      condition: {news: {}},
+    },
+  },
 ];
 
 export function newComparison() {
@@ -224,6 +232,7 @@ function indicatorFromJSON(json, meta) {
 function nodeFromJSON(json, meta, depth) {
   if (!plainObject(json)) throw new NotBuildable('a condition is not an object');
   const keys = Object.keys(json);
+  if ('news' in json) throw new NotBuildable('a news rule has nothing to build, its condition is exactly {"news": {}}');
   const mode = ['all', 'any'].find((key) => key in json);
   if (mode) {
     if (keys.length !== 1) throw new NotBuildable(`a group has keys next to "${mode}"`);
@@ -264,7 +273,9 @@ function eachOperand(node, visit) {
 //   'daily'  a 1day indicator or a field: evaluated on closed daily candles
 //   'price'  price and constants only: a stream rule that can be backtested
 //   'mixed'  stream and daily together, which the engine rejects
+//   'news'   the news condition: fires on news items, not on prices
 export function ruleKind(condition, meta) {
+  if (plainObject(condition) && plainObject(condition.news)) return 'news';
   let intraday = false;
   let daily = false;
   eachOperand(condition, (operand) => {
@@ -305,6 +316,7 @@ function describeOperand(operand) {
 // "price crosses above 48,000 AND RSI(5min, 14) is below 40".
 export function describeCondition(node, nested = false) {
   if (!plainObject(node)) return '…';
+  if (plainObject(node.news)) return 'news is published';
   for (const [mode, word] of [['all', ' AND '], ['any', ' OR ']]) {
     if (Array.isArray(node[mode])) {
       const text = node[mode].map((child) => describeCondition(child, true)).join(word);
