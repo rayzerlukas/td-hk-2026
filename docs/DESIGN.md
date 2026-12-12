@@ -252,6 +252,13 @@ cleared in between.
   immediately, and a request that already held a credit for the exhausted minute
   is not sent into it either.
 - Identical requests that are in flight at the same time are merged into one call.
+- Requests for candles or for one indicator that differ only in the symbol are
+  sent as one call. Twelve Data charges a call that names many symbols one
+  credit, so a backtest or a warm-up over a hundred symbols costs one credit
+  instead of a hundred. A request waits 15 ms for others like it; a call
+  carries at most 100 symbols and about 40,000 rows, and each symbol's part of
+  the answer is cached and failed on its own, so one unknown symbol does not
+  spoil the others. Fundamentals take one symbol per call and are not batched.
 - Responses are cached in `cache.db`, a second SQLite file, so cache writes never
   compete with the engine's commits. Daily candles and daily indicator series
   expire exactly at the next UTC midnight (the moment a candle that was open

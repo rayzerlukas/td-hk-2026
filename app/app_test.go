@@ -651,8 +651,12 @@ func TestBacktest(t *testing.T) {
 	if status, body := call(a, http.MethodGet, "/users/u1/rules/"+id+"/backtest?days=3", ""); status != http.StatusOK || body != want {
 		t.Fatalf("backtest: status = %d, body = %s, want 200 %s", status, body, want)
 	}
-	if requests, _ := credits(); requests != 2 || len(rest.Requests()) != 2 {
-		t.Errorf("after the first backtest: %d requests counted, %d received, want 2 and 2", requests, len(rest.Requests()))
+	// The rule's two symbols are asked for at the same moment and differ in
+	// nothing else, so they share one request unless the scheduler kept them
+	// apart for longer than a batch lingers.
+	first, _ := credits()
+	if first < 1 || first > 2 || len(rest.Requests()) != first {
+		t.Errorf("after the first backtest: %d requests counted, %d received, want 1 (2 at most) and as many", first, len(rest.Requests()))
 	}
 	for _, r := range rest.Requests() {
 		if r.Auth != "apikey "+key || strings.Contains(r.URL, key) {
@@ -672,9 +676,9 @@ func TestBacktest(t *testing.T) {
 	if status, body := call(a, http.MethodGet, "/users/u1/rules/"+id+"/backtest", ""); status != http.StatusOK || body != want {
 		t.Errorf("backtest without days: status = %d, body = %s, want 200 %s", status, body, want)
 	}
-	if requests, hits := credits(); requests != 2 || hits != 4 || len(rest.Requests()) != 2 {
-		t.Errorf("after three backtests: %d requests counted, %d cache hits, %d received; want 2, 4 and 2",
-			requests, hits, len(rest.Requests()))
+	if requests, hits := credits(); requests != first || hits != 4 || len(rest.Requests()) != first {
+		t.Errorf("after three backtests: %d requests counted, %d cache hits, %d received; want %d, 4 and %d",
+			requests, hits, len(rest.Requests()), first, first)
 	}
 
 	// A failing symbol fails the whole backtest; the answer names the symbol
