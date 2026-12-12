@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,34 +9,50 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/rayzerlukas/td-hk-2026/config"
+	"github.com/rayzerlukas/td-hk-2026/pkg/twelvedata/tdtest"
 )
 
-// newApp returns a running App on the database in dir. Port 0 lets the system
-// pick a free port; the tests talk to the handler directly. The App is
-// stopped and closed when the test ends.
+// newApp returns a running App on the database in dir, without a live price
+// stream. Port 0 lets the system pick a free port; the tests talk to the
+// handler directly. The App is stopped and closed when the test ends.
 func newApp(t *testing.T, dir string) *App {
 	t.Helper()
 	a, err := New(config.Config{DataDir: dir}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("New error: %v", err)
 	}
+	runApp(t, a)
+	return a
+}
+
+// runApp runs the App until the returned stop is called or the test ends,
+// then closes it. Run must return nil.
+func runApp(t *testing.T, a *App) (stop func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- a.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Run error: %v", err)
-		}
-		if err := a.Close(); err != nil {
-			t.Errorf("Close error: %v", err)
-		}
-	})
-	return a
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Run error: %v", err)
+			}
+			if err := a.Close(); err != nil {
+				t.Errorf("Close error: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 func TestHandler(t *testing.T) {
@@ -267,5 +284,176 @@ func TestRunReturnsEngineFailure(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after the engine failed")
+	}
+}
+
+// logBuffer is a log destination that can be read while the App writes to it.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// streamStatus is the "stream" object of GET /status as the tests read it.
+type streamStatus struct {
+	Enabled        bool     `json:"enabled"`
+	DisabledReason string   `json:"disabled_reason"`
+	Connected      bool     `json:"connected"`
+	Reconnects     int      `json:"reconnects"`
+	LastEvent      *string  `json:"last_event"`
+	Wanted         int      `json:"wanted"`
+	Subscribed     []string `json:"subscribed"`
+	LastError      string   `json:"last_error"`
+}
+
+func getStatus(t *testing.T, a *App) streamStatus {
+	t.Helper()
+	status, body := call(a, http.MethodGet, "/status", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET /status: status = %d, body = %s, want 200", status, body)
+	}
+	var got struct {
+		Stream streamStatus `json:"stream"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("GET /status: body = %s: %v", body, err)
+	}
+	return got.Stream
+}
+
+// eventually waits until cond holds and fails the test if it does not within
+// a time that only a hung test reaches.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting until %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestLiveStream runs the application as it is deployed, with only the
+// Twelve Data server replaced: a rule posted through the API is subscribed
+// on the WebSocket, a price event from there becomes an alert in the API.
+func TestLiveStream(t *testing.T) {
+	const key = "live-key-do-not-print"
+	srv := tdtest.NewServer()
+	t.Cleanup(srv.Close)
+	// The stream cannot come up at first. The API must not care.
+	srv.Refuse(http.StatusServiceUnavailable)
+
+	logs := &logBuffer{}
+	cfg := config.Config{DataDir: t.TempDir(), StreamEnabled: true, TwelveDataAPIKey: key}
+	a, err := newWithStream(cfg, slog.New(slog.NewTextHandler(logs, nil)), srv.URL())
+	if err != nil {
+		t.Fatalf("newWithStream error: %v", err)
+	}
+	stop := runApp(t, a)
+
+	eventually(t, "the first handshake was refused", func() bool { return getStatus(t, a).LastError != "" })
+	if st := getStatus(t, a); !st.Enabled || st.DisabledReason != "" || st.Connected || !strings.Contains(st.LastError, "HTTP 503") {
+		t.Fatalf("status while the stream is refused = %+v, want enabled, not connected, HTTP 503 as the error", st)
+	}
+	status, body := call(a, http.MethodPost, "/users/u1/rules",
+		`{"symbols": ["BTC/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 0}}}`)
+	if status != http.StatusCreated {
+		t.Fatalf("POST rule while the stream is down: status = %d, body = %s, want 201", status, body)
+	}
+
+	srv.Refuse(0)
+	eventually(t, "the rule's symbol is subscribed", func() bool {
+		st := getStatus(t, a)
+		return st.Connected && len(st.Subscribed) == 1 && st.Subscribed[0] == "BTC/USD"
+	})
+	if got := srv.Messages(); len(got) != 1 || got[0].Text != `{"action":"subscribe","params":{"symbols":"BTC/USD"}}` {
+		t.Fatalf("client messages = %+v, want the one subscribe for BTC/USD", got)
+	}
+
+	if err := srv.PushPrice("BTC/USD", 42000.5, 1700000000); err != nil {
+		t.Fatalf("push price: %v", err)
+	}
+	var alerts struct {
+		Alerts []struct {
+			Symbol      string `json:"symbol"`
+			TriggeredAt string `json:"triggered_at"`
+		} `json:"alerts"`
+	}
+	eventually(t, "the price event became an alert", func() bool {
+		status, body := call(a, http.MethodGet, "/users/u1/alerts", "")
+		if status != http.StatusOK {
+			t.Fatalf("GET alerts: status = %d, body = %s, want 200", status, body)
+		}
+		if err := json.Unmarshal([]byte(body), &alerts); err != nil {
+			t.Fatalf("GET alerts: body = %s: %v", body, err)
+		}
+		return len(alerts.Alerts) > 0
+	})
+	if len(alerts.Alerts) != 1 || alerts.Alerts[0].Symbol != "BTC/USD" || alerts.Alerts[0].TriggeredAt != "2023-11-14T22:13:20.000Z" {
+		t.Errorf("alerts = %+v, want one for BTC/USD triggered at the event's timestamp", alerts.Alerts)
+	}
+	if st := getStatus(t, a); st.LastEvent == nil || st.Wanted != 1 || st.Reconnects != 0 {
+		t.Errorf("status after the event = %+v, want a last event, 1 wanted, no reconnects", st)
+	}
+
+	// Shutting down says goodbye to the stream and never prints the key.
+	stop()
+	eventually(t, "the server sees the connection end", func() bool { return len(srv.Closes()) == 1 })
+	if got := srv.Closes()[0]; got != websocket.StatusNormalClosure {
+		t.Errorf("the server saw close status %v, want a normal closure", got)
+	}
+	if strings.Contains(logs.String(), key) {
+		t.Errorf("the log contains the API key:\n%s", logs.String())
+	}
+}
+
+// Without a key, or when switched off, the stream does not run; the log says
+// so once and the status endpoint says why.
+func TestStreamOff(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{"switched off", config.Config{StreamEnabled: false, TwelveDataAPIKey: "k"}, "STREAM_ENABLED is false"},
+		{"no key", config.Config{StreamEnabled: true}, "TWELVEDATA_API_KEY is not set"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := &logBuffer{}
+			tt.cfg.DataDir = t.TempDir()
+			a, err := New(tt.cfg, slog.New(slog.NewTextHandler(logs, nil)))
+			if err != nil {
+				t.Fatalf("New error: %v", err)
+			}
+			runApp(t, a)
+
+			st := getStatus(t, a)
+			if st.Enabled || st.DisabledReason != tt.want || st.Connected || st.Subscribed == nil {
+				t.Errorf("status = %+v, want the stream off because %q", st, tt.want)
+			}
+			line := `level=INFO msg="live price stream is off" reason="` + tt.want + `"`
+			if n := strings.Count(logs.String(), line); n != 1 {
+				t.Errorf("%d log lines %s, want 1:\n%s", n, line, logs.String())
+			}
+			// Rules on live symbols are still accepted; they just get no ticks.
+			status, body := call(a, http.MethodPost, "/users/u1/rules",
+				`{"symbols": ["BTC/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 0}}}`)
+			if status != http.StatusCreated {
+				t.Errorf("POST rule: status = %d, body = %s, want 201", status, body)
+			}
+		})
 	}
 }

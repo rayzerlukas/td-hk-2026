@@ -237,8 +237,9 @@ cleared in between.
 
 **WebSocket client.** One connection to `/v1/quotes/price`, authenticated with the
 `X-TD-APIKEY` header so the key never appears in a URL or a log line. The set of
-subscribed symbols is derived from the rule index: symbols are reference-counted,
-and changes are collected for a second and sent as a single subscribe or
+subscribed symbols is derived from the rule index: after every commit that
+changed it, the engine hands the stream the full set of live symbols that have
+rules. Changes are collected for a second and sent as a single subscribe or
 unsubscribe message, because the server accepts a limited number of client
 messages. A heartbeat goes out every 10 seconds. On an error, or when nothing
 (not even a heartbeat reply) has arrived for a while, the client reconnects with
@@ -306,7 +307,7 @@ batches. No endpoint requires authentication.
 | `POST /eval/ticks` | feed ticks for `EVAL:` symbols |
 | `GET /openapi.json` | OpenAPI 3.1 description of all of the above and the rule schema |
 | `GET /meta` | registered operands, operators, intervals and indicators |
-| `GET /healthz`, `GET /status` | liveness; stream, subscription and credit state |
+| `GET /healthz`, `GET /status` | liveness; state of the price stream and its subscriptions |
 | `GET /` | the UI |
 
 Every error is `{"error": "..."}` with a message that says what to fix. Times are
@@ -341,7 +342,7 @@ active rules with a one-click backtest, and a live feed of alerts.
 ```
 main.go                 calls cmd.Execute(), nothing else
 cmd/                    cobra commands; "serve" wires the application
-config/                 environment: TWELVEDATA_API_KEY, PORT, DATA_DIR
+config/                 environment: TWELVEDATA_API_KEY, STREAM_ENABLED, PORT, DATA_DIR
 app/
   rule/                 controller, service, repository, condition/ (the language)
   alert/                controller, service, repository

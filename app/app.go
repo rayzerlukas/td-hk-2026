@@ -20,23 +20,27 @@ import (
 	streamcontroller "github.com/rayzerlukas/td-hk-2026/app/stream/controller"
 	streamrepository "github.com/rayzerlukas/td-hk-2026/app/stream/repository"
 	streamservice "github.com/rayzerlukas/td-hk-2026/app/stream/service"
+	streamworker "github.com/rayzerlukas/td-hk-2026/app/stream/worker"
 	webcontroller "github.com/rayzerlukas/td-hk-2026/app/web/controller"
 	"github.com/rayzerlukas/td-hk-2026/config"
 	"github.com/rayzerlukas/td-hk-2026/pkg/httpx"
 	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
+	"github.com/rayzerlukas/td-hk-2026/pkg/twelvedata"
 )
 
 // maxBodyBytes bounds every request body; an eval batch of tens of thousands
 // of ticks fits comfortably.
 const maxBodyBytes = 16 << 20
 
-// App is the engine with everything it owns: the database, the tick engine
-// and the HTTP handler built on top of them.
+// App is the engine with everything it owns: the database, the tick engine,
+// the live price feed into it and the HTTP handler built on top of them.
 type App struct {
 	addr   string
 	log    *slog.Logger
 	db     *storage.DB
 	engine *streamservice.Engine
+	// feed is nil when the live price stream is switched off.
+	feed   *streamworker.Feed
 	router *gin.Engine
 }
 
@@ -44,6 +48,25 @@ type App struct {
 // loads the engine's state from it and wires the domains. The caller must
 // Close the App.
 func New(cfg config.Config, log *slog.Logger) (*App, error) {
+	return newWithStream(cfg, log, twelvedata.DefaultStreamURL)
+}
+
+// streamOffReason says why the live price stream does not run, or "" if it
+// does.
+func streamOffReason(cfg config.Config) string {
+	switch {
+	case !cfg.StreamEnabled:
+		return "STREAM_ENABLED is false"
+	case cfg.TwelveDataAPIKey == "":
+		return "TWELVEDATA_API_KEY is not set"
+	default:
+		return ""
+	}
+}
+
+// newWithStream is New with the address of the price stream, which tests point at
+// a fake.
+func newWithStream(cfg config.Config, log *slog.Logger, streamURL string) (*App, error) {
 	db, err := storage.Open(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("open storage in %s: %w", cfg.DataDir, err)
@@ -52,6 +75,27 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	rules := rulerepository.New(db)
 	alerts := alertrepository.New(db)
 	engine := streamservice.New(db, rules, alerts, streamrepository.New(db), log, time.Now)
+
+	var (
+		feed   *streamworker.Feed
+		stream webcontroller.StreamSource
+	)
+	streamOff := streamOffReason(cfg)
+	if streamOff == "" {
+		feed = streamworker.NewFeed(engine, twelvedata.StreamConfig{
+			URL:    streamURL,
+			APIKey: cfg.TwelveDataAPIKey,
+			Logger: log,
+		}, log)
+		// Registered before Load, so that the symbols of the stored rules
+		// are known to the stream before it connects: after a restart they
+		// are subscribed with the first message.
+		engine.OnLiveSymbols(feed.Stream().SetSymbols)
+		stream = feed.Stream()
+	} else {
+		log.Info("live price stream is off", "reason", streamOff)
+	}
+
 	if err := engine.Load(context.Background()); err != nil {
 		return nil, errors.Join(fmt.Errorf("load engine state: %w", err), db.Close())
 	}
@@ -73,12 +117,12 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 		httpx.Error(c, http.StatusMethodNotAllowed, "method "+c.Request.Method+" is not allowed on "+c.Request.URL.Path)
 	})
 
-	webcontroller.New().Register(r)
+	webcontroller.New(stream, streamOff).Register(r)
 	rulecontroller.New(ruleService, log).Register(r)
 	alertcontroller.New(alerts, log).Register(r)
 	streamcontroller.New(engine, log).Register(r)
 
-	return &App{addr: cfg.Addr(), log: log, db: db, engine: engine, router: r}, nil
+	return &App{addr: cfg.Addr(), log: log, db: db, engine: engine, feed: feed, router: r}, nil
 }
 
 // Handler returns the HTTP handler with its middleware chain and all routes.
@@ -88,12 +132,12 @@ func (a *App) Handler() http.Handler {
 	return a.router
 }
 
-// Run starts the engine loop and serves HTTP until ctx is cancelled. It then
-// lets the requests in flight finish and stops the engine only after the HTTP
-// server has stopped, so no request is left waiting for an engine that is
-// gone. If the engine loop ends first, because a commit failed, HTTP is
-// stopped and the engine's error is returned: the process must exit and start
-// again from the database.
+// Run starts the engine loop, serves HTTP and feeds live prices until ctx is
+// cancelled. It then lets the requests in flight finish and stops the engine
+// only after the HTTP server and the feed have stopped, so no request and no
+// tick is left waiting for an engine that is gone. If the engine loop ends
+// first, because a commit failed, the others are stopped and the engine's
+// error is returned: the process must exit and start again from the database.
 func (a *App) Run(ctx context.Context) error {
 	// Not derived from ctx: the engine has to outlive the HTTP server.
 	engineCtx, stopEngine := context.WithCancel(context.Background())
@@ -106,14 +150,34 @@ func (a *App) Run(ctx context.Context) error {
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- httpx.Serve(httpCtx, a.log, a.addr, a.router) }()
 
+	// The feed comes last and connects in the background: the API answers
+	// while the stream is still being dialled, and the engine it feeds is
+	// already running.
+	feedCtx, stopFeed := context.WithCancel(ctx)
+	defer stopFeed()
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		if a.feed == nil {
+			return
+		}
+		if err := a.feed.Run(feedCtx); err != nil {
+			a.log.Error("live price feed stopped with an error", "error", err)
+		}
+	}()
+
 	select {
 	case err := <-engineDone:
 		stopHTTP()
+		stopFeed()
 		if httpErr := <-httpDone; httpErr != nil {
 			a.log.Error("http server stopped with an error", "error", httpErr)
 		}
+		<-feedDone
 		return fmt.Errorf("engine stopped: %w", err)
 	case httpErr := <-httpDone:
+		stopFeed()
+		<-feedDone
 		stopEngine()
 		return errors.Join(httpErr, <-engineDone)
 	}
