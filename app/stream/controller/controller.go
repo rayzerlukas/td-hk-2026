@@ -25,10 +25,13 @@ import (
 	"github.com/rayzerlukas/td-hk-2026/pkg/rfc3339"
 )
 
-// evalPrefix marks the symbols that exist only for this endpoint. Ticks for
-// any other symbol come from the live stream; letting them in here would mix
-// invented prices into real ones.
-const evalPrefix = "EVAL:"
+// Times are stored as unix nanoseconds, which reach only from 1677 to 2262; a
+// tick outside these bounds would be stored as another time. earliestTick is
+// the first time accepted, latestTick the first one rejected.
+var (
+	earliestTick = time.Date(1678, 1, 1, 0, 0, 0, 0, time.UTC)
+	latestTick   = time.Date(2262, 1, 1, 0, 0, 0, 0, time.UTC)
+)
 
 // Submitter is the engine as this endpoint sees it.
 type Submitter interface {
@@ -182,9 +185,11 @@ func decodeTick(rt *rawTick) (stream.Tick, string) {
 	if !ok || symbol == "" {
 		return stream.Tick{}, ".symbol: must be a non-empty string"
 	}
-	if !strings.HasPrefix(symbol, evalPrefix) {
+	// Ticks for any other symbol come from the live stream; letting them in
+	// here would mix invented prices into real ones.
+	if !strings.HasPrefix(symbol, stream.EvalPrefix) {
 		return stream.Tick{}, fmt.Sprintf(".symbol: %q is not an EVAL: symbol; this endpoint only accepts symbols starting with %q",
-			symbol, evalPrefix)
+			symbol, stream.EvalPrefix)
 	}
 
 	price, ok := jsonNumber(rt.Price)
@@ -192,14 +197,17 @@ func decodeTick(rt *rawTick) (stream.Tick, string) {
 		return stream.Tick{}, ".price: must be a number"
 	}
 
-	at, ok := jsonTime(rt.Timestamp)
-	if !ok {
+	text, isString := jsonString(rt.Timestamp)
+	if !isString {
 		// A non-string timestamp is shown as the JSON it was sent as.
-		shown, isString := jsonString(rt.Timestamp)
-		if !isString {
-			shown = string(rt.Timestamp)
-		}
-		return stream.Tick{}, fmt.Sprintf(".timestamp: %q is not an RFC 3339 time, e.g. 2026-12-12T15:00:00.120Z", shown)
+		return stream.Tick{}, timestampError(string(rt.Timestamp))
+	}
+	at, err := rfc3339.Parse(text)
+	if err != nil {
+		return stream.Tick{}, timestampError(text)
+	}
+	if at.Before(earliestTick) || !at.Before(latestTick) {
+		return stream.Tick{}, fmt.Sprintf(".timestamp: %q is outside the supported range 1678-01-01 to 2262-01-01", text)
 	}
 
 	return stream.Tick{Symbol: symbol, Price: price, Time: at}, ""
@@ -237,13 +245,8 @@ func jsonNumber(raw json.RawMessage) (float64, bool) {
 	return f, err == nil
 }
 
-func jsonTime(raw json.RawMessage) (time.Time, bool) {
-	s, ok := jsonString(raw)
-	if !ok {
-		return time.Time{}, false
-	}
-	t, err := rfc3339.Parse(s)
-	return t, err == nil
+func timestampError(shown string) string {
+	return fmt.Sprintf(".timestamp: %q is not an RFC 3339 time, e.g. 2026-12-12T15:00:00.120Z", shown)
 }
 
 // firstByte returns the first byte of a JSON value that is not white space,

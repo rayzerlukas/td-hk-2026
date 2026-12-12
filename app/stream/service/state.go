@@ -6,10 +6,8 @@ import (
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
+	"github.com/rayzerlukas/td-hk-2026/app/stream"
 )
-
-// evalPrefix marks the symbols that exist only for the eval endpoint.
-const evalPrefix = "EVAL:"
 
 // persistent reports whether a symbol keeps its state without a rule and
 // across a restart. Nothing but the ticks themselves can rebuild the history
@@ -20,7 +18,7 @@ const evalPrefix = "EVAL:"
 // It is a property of the symbol. Where a tick came from plays no part here
 // or anywhere else in the engine.
 func persistent(symbol string) bool {
-	return strings.HasPrefix(symbol, evalPrefix)
+	return strings.HasPrefix(symbol, stream.EvalPrefix)
 }
 
 // snapshot is what a rule can read about a symbol at one tick.

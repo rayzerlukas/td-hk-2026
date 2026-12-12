@@ -125,6 +125,13 @@ func TestSince(t *testing.T) {
 		{"microseconds", "?since=2026-12-12T10%3A00%3A00.123456Z", time.Date(2026, 12, 12, 10, 0, 0, 123_456_000, time.UTC)},
 		{"+00:00 offset", "?since=2026-12-12T10%3A00%3A00.123456%2B00%3A00", time.Date(2026, 12, 12, 10, 0, 0, 123_456_000, time.UTC)},
 		{"other offset", "?since=2026-12-12T14%3A00%3A00%2B04%3A00", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)},
+		// Lenient forms of a query string typed by hand.
+		{"unencoded + of +00:00", "?since=2026-12-12T15:00:00+00:00", time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)},
+		{"unencoded + of +04:00, with a fraction", "?since=2026-12-12T19:00:00.123456+04:00", time.Date(2026, 12, 12, 15, 0, 0, 123_456_000, time.UTC)},
+		{"encoded space for +", "?since=2026-12-12T15:00:00%2000:00", time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)},
+		{"no zone", "?since=2026-12-12T15:00:00", time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)},
+		{"no zone, with a fraction", "?since=2026-12-12T15:00:00.123456", time.Date(2026, 12, 12, 15, 0, 0, 123_456_000, time.UTC)},
+		{"date only", "?since=2026-12-12", time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,11 +152,14 @@ func TestSinceInvalid(t *testing.T) {
 		shown string
 	}{
 		{"garbage", "?since=yesterday", `yesterday`},
-		{"date only", "?since=2026-12-12", `2026-12-12`},
-		{"no zone", "?since=2026-12-12T15:00:00", `2026-12-12T15:00:00`},
 		{"unix seconds", "?since=1765551600", `1765551600`},
-		// An unencoded + arrives as a space.
-		{"unencoded plus", "?since=2026-12-12T10:00:00+00:00", `2026-12-12T10:00:00 00:00`},
+		{"no month", "?since=2026-12", `2026-12`},
+		{"month out of range", "?since=2026-13-12", `2026-13-12`},
+		{"no seconds", "?since=2026-12-12T15:00Z", `2026-12-12T15:00Z`},
+		{"space instead of T", "?since=2026-12-12%2015:00:00Z", `2026-12-12 15:00:00Z`},
+		// A space is read as "+" only where an offset's sign stands.
+		{"space before a bad offset", "?since=2026-12-12T15:00:00%2000-00", `2026-12-12T15:00:00 00-00`},
+		{"trailing space", "?since=2026-12-12T15:00:00Z%20", `2026-12-12T15:00:00Z `},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

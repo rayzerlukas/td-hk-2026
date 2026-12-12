@@ -63,11 +63,37 @@ func toJSON(a alert.Alert) alertJSON {
 	}
 }
 
+// parseSince reads since more leniently than the API reads its own times.
+// It comes from a query string, where an unencoded "+" of an offset arrives
+// as a space, and where people and scripts leave out the zone or the time of
+// day. since only filters a list, so reading those forms as UTC is safe, and
+// it serves alerts where a 400 would serve nothing. Tick timestamps stay strict.
+func parseSince(raw string) (time.Time, error) {
+	t, err := rfc3339.Parse(raw)
+	if err == nil {
+		return t, nil
+	}
+	// "2026-12-12T15:00:00 00:00": the space stands where the "+" was.
+	if n := len(raw); n > 6 && raw[n-6] == ' ' {
+		if t, err := rfc3339.Parse(raw[:n-6] + "+" + raw[n-5:]); err == nil {
+			return t, nil
+		}
+	}
+	// Without a zone, with or without a fraction, and a date alone; time.Parse
+	// reads both as UTC.
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999", time.DateOnly} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, err
+}
+
 func (ctl *Controller) list(c *gin.Context) {
 	// The zero time asks for every alert: without since, nothing is filtered out.
 	var since time.Time
 	if raw := c.Query("since"); raw != "" {
-		t, err := rfc3339.Parse(raw)
+		t, err := parseSince(raw)
 		if err != nil {
 			httpx.Error(c, http.StatusBadRequest,
 				fmt.Sprintf("since: %q is not an RFC 3339 time, e.g. 2026-12-12T15:00:00Z", raw))

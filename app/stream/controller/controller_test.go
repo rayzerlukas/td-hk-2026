@@ -132,6 +132,28 @@ func TestTickValues(t *testing.T) {
 	})
 }
 
+// The ends of the range that unix nanoseconds can store are accepted to the
+// nanosecond; the times beyond them are rejected in TestBadTick.
+func TestTimestampRange(t *testing.T) {
+	const body = `{"ticks": [
+	  {"symbol": "EVAL:A", "price": 1, "timestamp": "1678-01-01T00:00:00Z"},
+	  {"symbol": "EVAL:B", "price": 1, "timestamp": "2261-12-31T23:59:59.999999999Z"}
+	]}`
+	engine := &fakeEngine{}
+	w := post(newRouter(engine, io.Discard), body)
+	wantBody(t, w, http.StatusOK, `{"accepted":2}`)
+	sameTicks(t, engine.got, []stream.Tick{
+		{Symbol: "EVAL:A", Price: 1, Time: time.Date(1678, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{Symbol: "EVAL:B", Price: 1, Time: time.Date(2261, 12, 31, 23, 59, 59, 999_999_999, time.UTC)},
+	})
+	// What the engine gets survives the trip through unix nanoseconds.
+	for i, tick := range engine.got {
+		if back := time.Unix(0, tick.Time.UnixNano()).UTC(); !back.Equal(tick.Time) {
+			t.Errorf("tick %d: %v comes back from unix nanoseconds as %v", i, tick.Time, back)
+		}
+	}
+}
+
 func TestEmptyBatch(t *testing.T) {
 	for _, body := range []string{`{"ticks": []}`, `{"ticks":[ ]}`} {
 		engine := &fakeEngine{}
@@ -183,6 +205,9 @@ func TestBadTick(t *testing.T) {
 	const objectMsg = `ticks[1]: must be an object with symbol, price and timestamp`
 	const symbolMsg = `ticks[1].symbol: must be a non-empty string`
 	const priceMsg = `ticks[1].price: must be a number`
+	rangeMsg := func(shown string) string {
+		return `ticks[1].timestamp: \"` + shown + `\" is outside the supported range 1678-01-01 to 2262-01-01`
+	}
 	timeMsg := func(shown string) string {
 		return `ticks[1].timestamp: \"` + shown + `\" is not an RFC 3339 time, e.g. 2026-12-12T15:00:00.120Z`
 	}
@@ -222,6 +247,16 @@ func TestBadTick(t *testing.T) {
 		{"timestamp date only", `{"symbol": "EVAL:A", "price": 1, "timestamp": "2026-12-12"}`, timeMsg(`2026-12-12`)},
 		{"timestamp without zone", `{"symbol": "EVAL:A", "price": 1, "timestamp": "2026-12-12T15:00:01"}`, timeMsg(`2026-12-12T15:00:01`)},
 		{"timestamp garbage", `{"symbol": "EVAL:A", "price": 1, "timestamp": "soon"}`, timeMsg(`soon`)},
+		{"timestamp after the range", `{"symbol": "EVAL:A", "price": 1, "timestamp": "2300-01-01T00:00:00Z"}`,
+			rangeMsg(`2300-01-01T00:00:00Z`)},
+		{"timestamp at the end of the range", `{"symbol": "EVAL:A", "price": 1, "timestamp": "2262-01-01T00:00:00Z"}`,
+			rangeMsg(`2262-01-01T00:00:00Z`)},
+		{"timestamp at the end of the range, by offset", `{"symbol": "EVAL:A", "price": 1, "timestamp": "2261-12-31T22:00:00-02:00"}`,
+			rangeMsg(`2261-12-31T22:00:00-02:00`)},
+		{"timestamp just before the range", `{"symbol": "EVAL:A", "price": 1, "timestamp": "1677-12-31T23:59:59.999999999Z"}`,
+			rangeMsg(`1677-12-31T23:59:59.999999999Z`)},
+		{"timestamp long before the range", `{"symbol": "EVAL:A", "price": 1, "timestamp": "0001-01-01T00:00:00Z"}`,
+			rangeMsg(`0001-01-01T00:00:00Z`)},
 
 		// The first problem in field order wins.
 		{"symbol before price", `{"symbol": "", "price": "x"}`, symbolMsg},

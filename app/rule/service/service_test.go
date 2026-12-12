@@ -10,8 +10,7 @@ import (
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
-	"github.com/rayzerlukas/td-hk-2026/app/rule/repository"
-	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
+	"github.com/rayzerlukas/td-hk-2026/app/rule/ruletest"
 )
 
 const validCondition = `{"left": {"price": {}}, "op": "gt", "right": {"value": 1}}`
@@ -36,20 +35,10 @@ func (f *fakeStore) Delete(context.Context, string, string) (bool, error) {
 	return false, f.err
 }
 
-// newStoredService returns a service on a real database in a temporary directory.
-func newStoredService(t *testing.T) *Service {
-	t.Helper()
-	db, err := storage.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close storage: %v", err)
-		}
-	})
-	repo := repository.New(db)
-	return New(NewDirectStore(db, repo), repo)
+// newStoredService returns a service on an in-memory store that keeps what it is given.
+func newStoredService() *Service {
+	store := ruletest.NewStore()
+	return New(store, store)
 }
 
 func TestCreateValidation(t *testing.T) {
@@ -213,7 +202,7 @@ func TestCreateStoreFailure(t *testing.T) {
 
 func TestRulesAreScopedToTheirUser(t *testing.T) {
 	ctx := context.Background()
-	svc := newStoredService(t)
+	svc := newStoredService()
 
 	first, err := svc.Create(ctx, "alice", []byte(`{"name": "first", "symbols": ["EUR/USD"], "condition": `+validCondition+`}`))
 	if err != nil {

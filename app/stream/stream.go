@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// EvalPrefix marks the symbols that exist only for POST /eval/ticks: they get
+// ticks from nowhere else, and time for them is the time of their ticks.
+const EvalPrefix = "EVAL:"
+
 // Tick is one price observation. The engine treats every tick the same way,
 // wherever it came from.
 type Tick struct {
