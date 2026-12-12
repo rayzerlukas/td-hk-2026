@@ -14,6 +14,8 @@ import (
 
 	alertcontroller "github.com/rayzerlukas/td-hk-2026/app/alert/controller"
 	alertrepository "github.com/rayzerlukas/td-hk-2026/app/alert/repository"
+	dailycontroller "github.com/rayzerlukas/td-hk-2026/app/daily/controller"
+	dailyservice "github.com/rayzerlukas/td-hk-2026/app/daily/service"
 	rulecontroller "github.com/rayzerlukas/td-hk-2026/app/rule/controller"
 	rulerepository "github.com/rayzerlukas/td-hk-2026/app/rule/repository"
 	ruleservice "github.com/rayzerlukas/td-hk-2026/app/rule/service"
@@ -32,12 +34,14 @@ import (
 // of ticks fits comfortably.
 const maxBodyBytes = 16 << 20
 
-// App is the engine with everything it owns: the database, the tick engine,
+// App is the engine with everything it owns: the databases, the tick engine,
 // the live price feed into it and the HTTP handler built on top of them.
 type App struct {
-	addr   string
-	log    *slog.Logger
-	db     *storage.DB
+	addr string
+	log  *slog.Logger
+	db   *storage.DB
+	// cache is nil when no Twelve Data key is configured.
+	cache  *twelvedata.SQLiteCache
 	engine *streamservice.Engine
 	// feed is nil when the live price stream is switched off.
 	feed   *streamworker.Feed
@@ -48,7 +52,7 @@ type App struct {
 // loads the engine's state from it and wires the domains. The caller must
 // Close the App.
 func New(cfg config.Config, log *slog.Logger) (*App, error) {
-	return newWithStream(cfg, log, twelvedata.DefaultStreamURL)
+	return newWithTwelveData(cfg, log, twelvedata.DefaultStreamURL, twelvedata.DefaultBaseURL)
 }
 
 // streamOffReason says why the live price stream does not run, or "" if it
@@ -64,12 +68,38 @@ func streamOffReason(cfg config.Config) string {
 	}
 }
 
-// newWithStream is New with the address of the price stream, which tests point at
-// a fake.
-func newWithStream(cfg config.Config, log *slog.Logger, streamURL string) (*App, error) {
+// newWithTwelveData is New with the addresses of the price stream and of the
+// REST API, which tests point at fakes.
+func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL string) (*App, error) {
 	db, err := storage.Open(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("open storage in %s: %w", cfg.DataDir, err)
+	}
+
+	// Without a key backtests and credits stay nil interfaces: that is how
+	// the controllers know "not configured", and a nil pointer inside an
+	// interface would not be it.
+	var (
+		cache     *twelvedata.SQLiteCache
+		backtests dailycontroller.Backtester
+		credits   webcontroller.CreditSource
+	)
+	if cfg.TwelveDataAPIKey != "" {
+		cache, err = twelvedata.NewSQLiteCache(cfg.DataDir)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("open Twelve Data cache in %s: %w", cfg.DataDir, err), db.Close())
+		}
+		client := twelvedata.NewClient(twelvedata.ClientConfig{
+			BaseURL: restURL,
+			APIKey:  cfg.TwelveDataAPIKey,
+			Limiter: twelvedata.NewLimiter(twelvedata.DefaultLimiterConfig(cfg.CreditsPerMinute)),
+			Cache:   cache,
+			Logger:  log,
+		})
+		backtests = dailyservice.New(dailyservice.FromClient(client), time.Now, log)
+		credits = client
+	} else {
+		log.Info("backtest is off", "reason", "TWELVEDATA_API_KEY is not set")
 	}
 
 	rules := rulerepository.New(db)
@@ -96,8 +126,9 @@ func newWithStream(cfg config.Config, log *slog.Logger, streamURL string) (*App,
 		log.Info("live price stream is off", "reason", streamOff)
 	}
 
+	a := &App{addr: cfg.Addr(), log: log, db: db, cache: cache, engine: engine, feed: feed}
 	if err := engine.Load(context.Background()); err != nil {
-		return nil, errors.Join(fmt.Errorf("load engine state: %w", err), db.Close())
+		return nil, errors.Join(fmt.Errorf("load engine state: %w", err), a.Close())
 	}
 	// Rules are written by the engine, the only writer of the database, so
 	// that a rule and the engine's index of it change in one transaction.
@@ -117,12 +148,14 @@ func newWithStream(cfg config.Config, log *slog.Logger, streamURL string) (*App,
 		httpx.Error(c, http.StatusMethodNotAllowed, "method "+c.Request.Method+" is not allowed on "+c.Request.URL.Path)
 	})
 
-	webcontroller.New(stream, streamOff).Register(r)
+	webcontroller.New(stream, streamOff, credits).Register(r)
 	rulecontroller.New(ruleService, log).Register(r)
+	dailycontroller.New(ruleService, backtests, log).Register(r)
 	alertcontroller.New(alerts, log).Register(r)
 	streamcontroller.New(engine, log).Register(r)
 
-	return &App{addr: cfg.Addr(), log: log, db: db, engine: engine, feed: feed, router: r}, nil
+	a.router = r
+	return a, nil
 }
 
 // Handler returns the HTTP handler with its middleware chain and all routes.
@@ -183,7 +216,11 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
-// Close releases the database. It is called after Run has returned.
+// Close releases the databases. It is called after Run has returned.
 func (a *App) Close() error {
-	return a.db.Close()
+	err := a.db.Close()
+	if a.cache != nil {
+		err = errors.Join(err, a.cache.Close())
+	}
+	return err
 }

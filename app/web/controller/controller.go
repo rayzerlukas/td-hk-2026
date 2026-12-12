@@ -17,16 +17,23 @@ type StreamSource interface {
 	Status() twelvedata.StreamStatus
 }
 
+// CreditSource is the Twelve Data REST client as the status endpoint sees it.
+type CreditSource interface {
+	Stats() twelvedata.ClientStats
+}
+
 // Controller handles the engine's own endpoints.
 type Controller struct {
 	stream    StreamSource
 	streamOff string
+	credits   CreditSource
 }
 
 // New returns the controller. stream is nil when the live price stream is
-// switched off; streamOff then says why.
-func New(stream StreamSource, streamOff string) *Controller {
-	return &Controller{stream: stream, streamOff: streamOff}
+// switched off; streamOff then says why. credits is nil when no Twelve Data
+// key is configured and the engine makes no REST calls.
+func New(stream StreamSource, streamOff string, credits CreditSource) *Controller {
+	return &Controller{stream: stream, streamOff: streamOff, credits: credits}
 }
 
 // Register adds the controller's routes to r.
@@ -59,7 +66,55 @@ type streamStatus struct {
 	LastNoticeAt   *string  `json:"last_notice_at"`
 }
 
+// creditStatus is the "credits" object of GET /status: how much of the
+// minute's REST budget is spent, who is waiting for the rest, and what the
+// cache saved.
+type creditStatus struct {
+	PerMinute      int `json:"per_minute"`
+	UsedThisMinute int `json:"used_this_minute"`
+	// Waiting counts the requests waiting for a credit, by request class.
+	Waiting map[twelvedata.Class]int `json:"waiting"`
+	// PausedUntil is set while a 429 keeps the engine from spending credits.
+	PausedUntil *string `json:"paused_until"`
+	Requests    int64   `json:"requests"`
+	CacheHits   int64   `json:"cache_hits"`
+	RateLimited int64   `json:"rate_limited"`
+}
+
+// statusBody is the body of GET /status. It is a struct rather than a map
+// so that the keys keep this order.
+type statusBody struct {
+	Stream streamStatus `json:"stream"`
+	// Credits is null when no Twelve Data key is configured.
+	Credits *creditStatus `json:"credits"`
+}
+
 func (ctl *Controller) status(c *gin.Context) {
+	c.JSON(http.StatusOK, statusBody{Stream: ctl.streamStatus(), Credits: ctl.creditStatus()})
+}
+
+func (ctl *Controller) creditStatus() *creditStatus {
+	if ctl.credits == nil {
+		return nil
+	}
+	st := ctl.credits.Stats()
+	waiting := st.Limiter.Waiting
+	if waiting == nil {
+		// A nil map marshals as null; waiting is always an object.
+		waiting = map[twelvedata.Class]int{}
+	}
+	return &creditStatus{
+		PerMinute:      st.Limiter.PerMinute,
+		UsedThisMinute: st.Limiter.Used,
+		Waiting:        waiting,
+		PausedUntil:    timeOrNull(st.Limiter.PausedUntil),
+		Requests:       st.Requests,
+		CacheHits:      st.CacheHits,
+		RateLimited:    st.RateLimited,
+	}
+}
+
+func (ctl *Controller) streamStatus() streamStatus {
 	out := streamStatus{
 		DisabledReason: ctl.streamOff,
 		Subscribed:     []string{},
@@ -82,7 +137,7 @@ func (ctl *Controller) status(c *gin.Context) {
 			LastNoticeAt:   timeOrNull(st.LastNoticeAt),
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"stream": out})
+	return out
 }
 
 // timeOrNull formats t for the API; the zero time, "never", becomes null.

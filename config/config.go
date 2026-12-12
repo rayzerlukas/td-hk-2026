@@ -9,6 +9,12 @@ import (
 	"strings"
 )
 
+const (
+	// maxCreditsPerMinute is what the Twelve Data key allows.
+	maxCreditsPerMinute     = 610
+	defaultCreditsPerMinute = 590
+)
+
 // Config is everything the engine needs to know about its surroundings.
 type Config struct {
 	// Port is the TCP port the HTTP API listens on.
@@ -21,6 +27,10 @@ type Config struct {
 	// allows three connections, so local runs can leave the stream to the
 	// deployed engine.
 	StreamEnabled bool
+	// CreditsPerMinute is how many Twelve Data REST credits the engine spends
+	// per clock minute at most. The default stays below what the key allows,
+	// so that a call counted in the neighbouring minute does not cost a 429.
+	CreditsPerMinute int
 	// LogLevel is the minimum level written to the log.
 	LogLevel slog.Level
 }
@@ -34,6 +44,7 @@ func Load(getenv func(string) string) (Config, error) {
 		// header value, and the stream would never connect.
 		TwelveDataAPIKey: strings.TrimSpace(getenv("TWELVEDATA_API_KEY")),
 		StreamEnabled:    true,
+		CreditsPerMinute: defaultCreditsPerMinute,
 		LogLevel:         slog.LevelInfo,
 	}
 	if v := getenv("PORT"); v != "" {
@@ -52,6 +63,13 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.StreamEnabled = false
 	default:
 		return Config{}, fmt.Errorf("STREAM_ENABLED: %q is not true, false, 1 or 0", v)
+	}
+	if v := getenv("CREDITS_PER_MINUTE"); v != "" {
+		credits, err := strconv.Atoi(v)
+		if err != nil || credits < 1 || credits > maxCreditsPerMinute {
+			return Config{}, fmt.Errorf("CREDITS_PER_MINUTE: %q is not a whole number between 1 and %d", v, maxCreditsPerMinute)
+		}
+		cfg.CreditsPerMinute = credits
 	}
 	if v := getenv("LOG_LEVEL"); v != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(v)); err != nil {

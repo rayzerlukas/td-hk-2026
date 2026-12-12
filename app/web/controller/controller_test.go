@@ -19,6 +19,13 @@ func (f fakeStream) Status() twelvedata.StreamStatus {
 	return twelvedata.StreamStatus(f)
 }
 
+// fakeCredits is a REST client with fixed counters.
+type fakeCredits twelvedata.ClientStats
+
+func (f fakeCredits) Stats() twelvedata.ClientStats {
+	return twelvedata.ClientStats(f)
+}
+
 func get(t *testing.T, ctl *Controller, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -30,7 +37,8 @@ func get(t *testing.T, ctl *Controller, path string) *httptest.ResponseRecorder 
 }
 
 // The status body is pinned byte for byte: key names, key order, the time
-// format, null for a time that never was and [] for an empty list.
+// format, null for a time that never was, [] for an empty list and null for
+// the credits of an engine without a Twelve Data key.
 func TestStatus(t *testing.T) {
 	tests := []struct {
 		name string
@@ -39,17 +47,31 @@ func TestStatus(t *testing.T) {
 	}{
 		{
 			name: "stream switched off",
-			ctl:  New(nil, "TWELVEDATA_API_KEY is not set"),
+			ctl:  New(nil, "TWELVEDATA_API_KEY is not set", nil),
 			want: `{"stream":{"enabled":false,"disabled_reason":"TWELVEDATA_API_KEY is not set",` +
 				`"connected":false,"connected_since":null,"reconnects":0,"last_event":null,"wanted":0,` +
-				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"","last_notice":"","last_notice_at":null}}`,
+				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"","last_notice":"","last_notice_at":null},` +
+				`"credits":null}`,
+		},
+		{
+			name: "stream switched off, REST client idle",
+			ctl: New(nil, "STREAM_ENABLED is false", fakeCredits{Limiter: twelvedata.LimiterStats{
+				PerMinute: 590,
+				Waiting:   map[twelvedata.Class]int{twelvedata.Interactive: 0, twelvedata.Warmup: 0, twelvedata.Background: 0},
+			}}),
+			want: `{"stream":{"enabled":false,"disabled_reason":"STREAM_ENABLED is false",` +
+				`"connected":false,"connected_since":null,"reconnects":0,"last_event":null,"wanted":0,` +
+				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"","last_notice":"","last_notice_at":null},` +
+				`"credits":{"per_minute":590,"used_this_minute":0,"waiting":{"background":0,"interactive":0,"warmup":0},` +
+				`"paused_until":null,"requests":0,"cache_hits":0,"rate_limited":0}}`,
 		},
 		{
 			name: "enabled and not connected yet",
-			ctl:  New(fakeStream{Wanted: 2, LastError: "dial: connection refused"}, ""),
+			ctl:  New(fakeStream{Wanted: 2, LastError: "dial: connection refused"}, "", fakeCredits{}),
 			want: `{"stream":{"enabled":true,"disabled_reason":"",` +
 				`"connected":false,"connected_since":null,"reconnects":0,"last_event":null,"wanted":2,` +
-				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"dial: connection refused","last_notice":"","last_notice_at":null}}`,
+				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"dial: connection refused","last_notice":"","last_notice_at":null},` +
+				`"credits":{"per_minute":0,"used_this_minute":0,"waiting":{},"paused_until":null,"requests":0,"cache_hits":0,"rate_limited":0}}`,
 		},
 		{
 			name: "connected",
@@ -66,12 +88,25 @@ func TestStatus(t *testing.T) {
 				LastError:      "connection lost after 12m0s and 73 client messages: read: EOF",
 				LastNotice:     `unknown event: {"event":"x"}`,
 				LastNoticeAt:   time.Date(2026, 12, 12, 11, 0, 1, 500_000_000, time.UTC),
-			}, ""),
+			}, "", fakeCredits{
+				Requests:    1234,
+				CacheHits:   5678,
+				Merged:      9,
+				RateLimited: 2,
+				Limiter: twelvedata.LimiterStats{
+					PerMinute:   590,
+					Used:        590,
+					Waiting:     map[twelvedata.Class]int{twelvedata.Interactive: 12, twelvedata.Warmup: 3, twelvedata.Background: 40},
+					PausedUntil: time.Date(2026, 12, 12, 11, 6, 1, 0, time.UTC),
+				},
+			}),
 			want: `{"stream":{"enabled":true,"disabled_reason":"",` +
 				`"connected":true,"connected_since":"2026-12-12T11:00:00.000Z","reconnects":3,"last_event":"2026-12-12T11:00:05.250001Z","wanted":3,` +
 				`"subscribed":["AAPL","BTC/USD"],"refused":["NOPE"],"client_messages":17,` +
 				`"last_error":"connection lost after 12m0s and 73 client messages: read: EOF",` +
-				`"last_notice":"unknown event: {\"event\":\"x\"}","last_notice_at":"2026-12-12T11:00:01.500Z"}}`,
+				`"last_notice":"unknown event: {\"event\":\"x\"}","last_notice_at":"2026-12-12T11:00:01.500Z"},` +
+				`"credits":{"per_minute":590,"used_this_minute":590,"waiting":{"background":40,"interactive":12,"warmup":3},` +
+				`"paused_until":"2026-12-12T11:06:01.000Z","requests":1234,"cache_hits":5678,"rate_limited":2}}`,
 		},
 	}
 	for _, tt := range tests {
@@ -91,7 +126,7 @@ func TestStatus(t *testing.T) {
 }
 
 func TestHealth(t *testing.T) {
-	w := get(t, New(nil, "off"), "/healthz")
+	w := get(t, New(nil, "off", nil), "/healthz")
 	if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusOK || got != `{"status":"ok"}` {
 		t.Errorf("GET /healthz = %d %s, want 200 {\"status\":\"ok\"}", w.Code, got)
 	}
