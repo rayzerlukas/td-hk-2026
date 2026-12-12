@@ -246,6 +246,17 @@ func TestIntradayRule(t *testing.T) {
 	}
 }
 
+func TestNewsRuleHasNoBacktest(t *testing.T) {
+	fake := &fakeBacktester{}
+	a := newAPI(fake)
+	id := a.create(t, "trader", `{"symbols": ["AAPL"], "condition": {"news": {}}}`)
+	wantBody(t, a.do(http.MethodGet, "/users/trader/rules/"+id+"/backtest?days=30"), http.StatusBadRequest,
+		`{"error":"a news rule has no history to backtest; it fires on news published after the rule was created"}`)
+	if fake.calls != 0 {
+		t.Errorf("Backtest was called for a news rule")
+	}
+}
+
 func TestUpstreamFailure(t *testing.T) {
 	fake := &fakeBacktester{err: errors.New("AAPL: daily closes: twelvedata: API error 500: Internal Server Error")}
 	a := newAPI(fake)

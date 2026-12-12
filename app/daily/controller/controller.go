@@ -119,6 +119,11 @@ func (ctl *Controller) backtest(c *gin.Context) {
 		ctl.internalError(c, "parse stored condition", err)
 		return
 	}
+	if cond.Kind() == condition.News {
+		httpx.Error(c, http.StatusBadRequest,
+			"a news rule has no history to backtest; it fires on news published after the rule was created")
+		return
+	}
 	if !cond.Backtestable() {
 		httpx.Error(c, http.StatusBadRequest, fmt.Sprintf(
 			"backtest runs on daily candles; this rule uses an intraday indicator (%s) and can only be evaluated on the stream",

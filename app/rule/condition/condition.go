@@ -24,6 +24,7 @@ type Kind int
 const (
 	Stream Kind = iota // evaluated on every tick
 	Daily              // evaluated over closed daily candles
+	News               // fires once for every fresh news item of a symbol
 )
 
 // Condition is a parsed, validated condition. It is immutable and safe for
@@ -35,9 +36,19 @@ type Condition struct {
 	backtestable bool
 }
 
-// node is one element of the tree: an all, an any or a comparison.
+// node is one element of the tree: an all, an any, a comparison, or the news
+// condition, which is a tree of its own.
 type node interface {
 	eval(prev, cur Snapshot) bool
+}
+
+// newsNode is the condition of a news rule. It compares nothing: the rule
+// fires on news items, which no snapshot of prices carries, so on a snapshot
+// it never holds.
+type newsNode struct{}
+
+func (newsNode) eval(_, _ Snapshot) bool {
+	return false
 }
 
 type allNode []node
@@ -133,6 +144,12 @@ type parser struct {
 
 const nodeForms = `"all", "any" or a comparison with "left", "op" and "right"`
 
+// newsKey is the key of the news condition.
+const newsKey = "news"
+
+// NewsForm is the one way a news rule's condition is written.
+const NewsForm = `{"news": {}}`
+
 func (p *parser) node(v any, at *path) (node, error) {
 	obj, ok := v.(map[string]any)
 	if !ok {
@@ -144,6 +161,9 @@ func (p *parser) node(v any, at *path) (node, error) {
 	group := firstKey(obj, "all", "any")
 	compared := firstKey(obj, "left", "op", "right")
 	_, hasAny := obj["any"]
+	if news, ok := obj[newsKey]; ok {
+		return p.news(news, group+compared != "", at)
+	}
 	switch {
 	case group == "all" && hasAny:
 		return nil, errorf(at, `"all" and "any" cannot be in one object; nest one inside the other`)
@@ -163,6 +183,19 @@ func (p *parser) node(v any, at *path) (node, error) {
 	default:
 		return nil, errorf(at, "needs %s", nodeForms)
 	}
+}
+
+// news checks the news condition found at at. News is an event of its own
+// with nothing to compare, so it cannot be one part of a larger condition:
+// combined says the object also holds a group or a comparison.
+func (p *parser) news(v any, combined bool, at *path) (node, error) {
+	if at != rootPath || combined {
+		return nil, errorf(at, `"news" cannot be combined with other conditions; a news rule's condition is exactly %s`, NewsForm)
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return nil, errorf(at.child(newsKey), "must be an object; a news rule's condition is exactly %s", NewsForm)
+	}
+	return newsNode{}, nil
 }
 
 // firstKey returns the first of keys that obj has, or "".
@@ -239,6 +272,11 @@ func (p *parser) operand(v any, at *path) (Operand, error) {
 // API data are evaluated by different parts of the engine at different
 // moments, so one rule cannot wait for both.
 func (c *Condition) classify() error {
+	if _, ok := c.root.(newsNode); ok {
+		// News has no history on candles, so there is nothing to backtest.
+		c.kind = News
+		return nil
+	}
 	var intraday, daily string
 	for _, operand := range c.operands {
 		s, ok := operand.(scoped)
@@ -278,8 +316,9 @@ func (c *Condition) Kind() Kind {
 	return c.kind
 }
 
-// Backtestable is false for a rule with an intraday indicator: daily candles
-// cannot rebuild an intraday series.
+// Backtestable is false for a rule with an intraday indicator, because daily
+// candles cannot rebuild an intraday series, and for a news rule, because
+// candles hold no news.
 func (c *Condition) Backtestable() bool {
 	return c.backtestable
 }
