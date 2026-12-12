@@ -1,5 +1,6 @@
 // Package controller serves the endpoints that are about the engine itself
-// rather than about a user's rules: liveness, status and the landing page.
+// rather than about a user's rules: liveness, status, the description of the
+// API and of the rule language, and the trader's page.
 package controller
 
 import (
@@ -40,7 +41,10 @@ func New(stream StreamSource, streamOff string, credits CreditSource) *Controlle
 func (ctl *Controller) Register(r gin.IRouter) {
 	r.GET("/healthz", ctl.health)
 	r.GET("/status", ctl.status)
+	r.GET("/meta", ctl.meta)
+	r.GET("/openapi.json", ctl.openAPI)
 	r.GET("/", ctl.index)
+	r.GET("/assets/:file", ctl.asset)
 }
 
 func (ctl *Controller) health(c *gin.Context) {
@@ -155,8 +159,4 @@ func listOrEmpty(list []string) []string {
 		return []string{}
 	}
 	return list
-}
-
-func (ctl *Controller) index(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"service": "alert engine", "status": "ok"})
 }

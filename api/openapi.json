@@ -1,0 +1,1111 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Alert engine",
+    "version": "1.0.0",
+    "summary": "Traders describe market events as JSON rules; the engine watches Twelve Data and creates exactly one alert per firing.",
+    "description": "## Rules\n\nA rule is `{name, symbols, condition}`. The condition is `all` (AND), `any` (OR) or a comparison `left op right`, nested to any depth. Each side of a comparison is one operand: a constant (`value`), the symbol's `price`, an `indicator` or a fundamentals `field`. `GET /meta` lists every operand, operator, interval and indicator this engine accepts, read from the same registries the validator uses.\n\n**When a rule fires.** Every symbol of a rule is watched on its own. A rule fires for a symbol when its condition becomes true, and fires again only after the condition has been false in between (that re-arms it). One firing is exactly one alert, also across a restart of the engine.\n\n**Crossings.** `gt`, `gte`, `lt`, `lte` compare the current values. `crosses_above` is true only at the moment of the crossing: `left <= right` on the previous tick or candle and `left > right` on this one; `crosses_below` is the reverse. A crossing therefore needs a previous tick or candle: on a rule's first evaluation for a symbol there is none, so a crossing cannot fire there. Indicators are computed on closed candles, `price` on the tick.\n\n**A value that does not exist makes its comparison false.** It is not an error and not zero. This covers a `field` path that is absent or not a number for a symbol (`earnings` for an ETF), an indicator on a series that is still too short, and the previous side of a crossing on the first evaluation.\n\n**Stream rules and daily rules.** The kind of a rule follows from its operands; it is never declared.\n\n| Operands in the rule | Kind | `price` means | Evaluated |\n| --- | --- | --- | --- |\n| an indicator on an intraday interval (`1min`, `5min`, `15min`, `30min`, `1h`) | stream | the latest tick | on every tick; cannot be backtested |\n| an indicator on `1day`, or a `field` | daily | the close of the latest closed daily candle | by `backtest`, over closed daily candles; raises no live alerts |\n| only `price` and `value` | stream | the latest tick | on every tick; `backtest` runs it on daily closes |\n\nA rule that mixes an intraday indicator with a `1day` indicator or a `field` is rejected with `400`; the message names both parts. Use one kind per rule.\n\n**`EVAL:` symbols.** A symbol that starts with `EVAL:` exists only for `POST /eval/ticks`: it is never subscribed on the live stream and gets ticks only from that endpoint. Its time is the time of its ticks, not the wall clock, and a candle closes when the first tick of the next interval arrives. Rules on `EVAL:` symbols are created through the normal rules API and are evaluated exactly like rules on live symbols.\n\n## Conventions\n\n**Errors.** Every response that is not a success is `{\"error\": \"<path>: <what to fix>\"}`. For a rejected rule the path is the JSON path of the offending element inside the request body (`condition.all[1].left.indicator.interval`, `symbols[2]`, `name`, `body`), and the message lists what is allowed. For eval ticks it is `ticks[3]` or `ticks[3].price`; for query parameters it is the parameter's name (`since`, `days`). An unknown path is `404 {\"error\": \"no such endpoint: GET /nope\"}`; a known path with the wrong method is `405 {\"error\": \"method POST is not allowed on /healthz\"}`.\n\n**Times.** RFC 3339 in UTC with a `Z` suffix and exactly 3 fractional digits (`2026-12-12T15:00:00.480Z`), or exactly 6 when the time has microseconds. Requests may use any RFC 3339 time. A daily candle has no time of day: `backtest` reports `triggered_at` as a date, `YYYY-MM-DD`.\n\n**Lists** are always JSON arrays, never `null`. **Users** are implicit: any `user_id` is valid and sees only its own rules and alerts. No endpoint needs authentication. Unknown keys in a rule or in a condition node are ignored."
+  },
+  "servers": [
+    {"url": "/", "description": "The engine that serves this document"}
+  ],
+  "tags": [
+    {"name": "rules", "description": "Create, read and delete a user's rules"},
+    {"name": "alerts", "description": "What has fired"},
+    {"name": "backtest", "description": "What a rule would have fired over the last trading days"},
+    {"name": "eval", "description": "Feed ticks for EVAL: symbols"},
+    {"name": "engine", "description": "The engine itself: rule language, state, liveness, this document and the trader's page"}
+  ],
+  "paths": {
+    "/users/{user_id}/rules": {
+      "parameters": [{"$ref": "#/components/parameters/UserID"}],
+      "post": {
+        "tags": ["rules"],
+        "operationId": "createRule",
+        "summary": "Create a rule",
+        "description": "Validates the rule and stores it. The rule is evaluated from the next tick of each of its symbols; it never sees a tick from before it existed. Validation rejects only what cannot be evaluated, and reports the first problem it meets in the order `body`, `name`, `symbols`, `condition`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/RuleRequest"},
+              "examples": {
+                "streamPriceAndIndicator": {
+                  "summary": "Stream rule: price crossing with an RSI filter",
+                  "value": {
+                    "name": "EUR/USD above 1.085 with low RSI",
+                    "symbols": ["EUR/USD"],
+                    "condition": {"all": [
+                      {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}},
+                      {"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}}, "op": "lt", "right": {"value": 40}}
+                    ]}
+                  }
+                },
+                "priceLevel": {
+                  "summary": "Stream rule on price alone; it can also be backtested on daily closes",
+                  "value": {
+                    "name": "AAPL above 355",
+                    "symbols": ["AAPL"],
+                    "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 355}}
+                  }
+                },
+                "dailyMacdCross": {
+                  "summary": "Daily rule: MACD crosses above its signal line",
+                  "value": {
+                    "name": "MACD crosses signal",
+                    "symbols": ["AAPL", "MSFT"],
+                    "condition": {
+                      "left": {"indicator": {"name": "macd", "interval": "1day"}},
+                      "op": "crosses_above",
+                      "right": {"indicator": {"name": "macd", "interval": "1day", "output": "macd_signal"}}
+                    }
+                  }
+                },
+                "dailyFundamentals": {
+                  "summary": "Daily rule: earnings beat with a low RSI, or a cheap valuation",
+                  "value": {
+                    "name": "Earnings beat with low RSI",
+                    "symbols": ["AAPL"],
+                    "condition": {"any": [
+                      {"all": [
+                        {"left": {"field": "earnings.earnings.0.surprise_prc"}, "op": "gt", "right": {"value": 0}},
+                        {"left": {"indicator": {"name": "rsi", "interval": "1day", "time_period": 14}}, "op": "lt", "right": {"value": 50}}
+                      ]},
+                      {"left": {"field": "statistics.valuations_metrics.trailing_pe"}, "op": "lt", "right": {"value": 20}}
+                    ]}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The rule was stored and is being evaluated.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RuleCreated"},
+                "example": {"rule_id": "r_0f03e861354082ce"}
+              }
+            }
+          },
+          "400": {
+            "description": "The rule cannot be evaluated. The message starts with the JSON path of the element to fix.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "examples": {
+                  "unsupportedInterval": {"value": {"error": "condition.left.indicator.interval: unsupported interval \"13min\"; supported: 1min, 5min, 15min, 30min, 1h, 1day"}},
+                  "mixedKinds": {"value": {"error": "condition: a rule cannot combine an intraday indicator (rsi 5min) with daily data (sma 1day); use one kind per rule"}},
+                  "unknownOperator": {"value": {"error": "condition.op: unknown operator \"above\"; supported: crosses_above, crosses_below, gt, gte, lt, lte"}},
+                  "unknownOperand": {"value": {"error": "condition.left: unknown operand \"volume\"; supported: field, indicator, price, value"}},
+                  "unknownOutput": {"value": {"error": "condition.left.indicator.output: unknown output \"signal\" for macd; supported: macd, macd_signal, macd_hist"}},
+                  "notAStreamIndicator": {"value": {"error": "condition.left.indicator.name: indicator \"adx\" is not available on the stream; stream indicators: bbands, ema, macd, roc, rsi, sma"}},
+                  "parameterOutOfRange": {"value": {"error": "condition.left.indicator: parameter \"time_period\" must be at least 1, got 0"}},
+                  "fieldWithoutPath": {"value": {"error": "condition.left.field: \"statistics\" has no path after the endpoint; expected <endpoint>.<path>, e.g. \"statistics.valuations_metrics.trailing_pe\""}},
+                  "emptyGroup": {"value": {"error": "condition.any: must be a non-empty array of conditions"}},
+                  "noSymbols": {"value": {"error": "symbols: must be a non-empty array of symbol strings, e.g. [\"EUR/USD\"]"}},
+                  "brokenJSON": {"value": {"error": "body: not valid JSON: unexpected end of JSON input"}}
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 1 MiB.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "example": {"error": "request body too large"}
+              }
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "get": {
+        "tags": ["rules"],
+        "operationId": "listRules",
+        "summary": "List the user's rules",
+        "description": "Oldest first. A user without rules gets an empty array.",
+        "responses": {
+          "200": {
+            "description": "The user's rules.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RuleList"},
+                "example": {"rules": [
+                  {
+                    "rule_id": "r_0f03e861354082ce",
+                    "name": "EUR/USD above 1.085 with low RSI",
+                    "symbols": ["EVAL:A"],
+                    "condition": {"all": [
+                      {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}},
+                      {"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}}, "op": "lt", "right": {"value": 40}}
+                    ]}
+                  },
+                  {
+                    "rule_id": "r_66bd36b27893ecc5",
+                    "name": "AAPL above 355",
+                    "symbols": ["AAPL"],
+                    "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 355}}
+                  }
+                ]}
+              }
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/users/{user_id}/rules/{rule_id}": {
+      "parameters": [
+        {"$ref": "#/components/parameters/UserID"},
+        {"$ref": "#/components/parameters/RuleID"}
+      ],
+      "get": {
+        "tags": ["rules"],
+        "operationId": "getRule",
+        "summary": "Get one rule",
+        "responses": {
+          "200": {
+            "description": "The rule, with the condition exactly as it was accepted.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Rule"},
+                "example": {
+                  "rule_id": "r_240462c5ddb7b1b4",
+                  "name": "A above 1.085",
+                  "symbols": ["EVAL:A"],
+                  "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}}
+                }
+              }
+            }
+          },
+          "404": {"$ref": "#/components/responses/RuleNotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "delete": {
+        "tags": ["rules"],
+        "operationId": "deleteRule",
+        "summary": "Delete a rule",
+        "description": "The rule stops being evaluated at once. Alerts it has already created stay in the user's alerts.",
+        "responses": {
+          "204": {"description": "The rule is gone. The response has no body."},
+          "404": {"$ref": "#/components/responses/RuleNotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/users/{user_id}/rules/{rule_id}/backtest": {
+      "parameters": [
+        {"$ref": "#/components/parameters/UserID"},
+        {"$ref": "#/components/parameters/RuleID"}
+      ],
+      "get": {
+        "tags": ["backtest"],
+        "operationId": "backtestRule",
+        "summary": "What the rule would have fired over the last N trading days",
+        "description": "Runs the rule over closed daily candles with the same fire and re-arm logic as the stream, one evaluation per candle, and reports the firings inside the window. A trading day is a day with a daily candle from Twelve Data for that symbol, so the window is per symbol: US trading days for stocks, every calendar day for crypto and forex. Only closed candles count; today's candle is still open. The candle before the window sets the starting state, so a crossing on the first day of the window is found and a condition that was already true before the window does not fire on its first day.\n\n`price` is the candle's close. An indicator is read from its own Twelve Data endpoint with the rule's parameters. A `field` is the current value and therefore the same on every day of the window.\n\nThe data comes from Twelve Data within the engine's credit limit, so the answer can take many seconds. The result is all or nothing: if any input cannot be fetched the request fails rather than report a partial list.",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "The number of trading days to look back.",
+            "required": false,
+            "schema": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30},
+            "example": 30
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The firings in the window, grouped by symbol in the rule's symbol order and oldest first within a symbol. No firing is an empty array.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/BacktestResult"},
+                "examples": {
+                  "priceLevel": {
+                    "summary": "AAPL price crosses above 355",
+                    "value": {"alerts": [
+                      {"symbol": "AAPL", "triggered_at": "2026-11-11", "values": {"price": 355.63}},
+                      {"symbol": "AAPL", "triggered_at": "2026-11-13", "values": {"price": 356.26999}},
+                      {"symbol": "AAPL", "triggered_at": "2026-11-25", "values": {"price": 355.57999}}
+                    ]}
+                  },
+                  "macdCross": {
+                    "summary": "MACD crosses above its signal line, two symbols",
+                    "value": {"alerts": [
+                      {"symbol": "AAPL", "triggered_at": "2026-11-11", "values": {"macd(1day)": 3.35334, "macd.macd_signal(1day)": 2.87643}},
+                      {"symbol": "AAPL", "triggered_at": "2026-11-27", "values": {"macd(1day)": 3.36466, "macd.macd_signal(1day)": 3.15103}},
+                      {"symbol": "MSFT", "triggered_at": "2026-11-09", "values": {"macd(1day)": 5.22509, "macd.macd_signal(1day)": 5.010987}}
+                    ]}
+                  },
+                  "fieldAndIndicator": {
+                    "summary": "Earnings surprise above 0 and RSI below 50",
+                    "value": {"alerts": [
+                      {"symbol": "AAPL", "triggered_at": "2026-11-02", "values": {"earnings.earnings.0.surprise_prc": 6.06, "rsi(1day,time_period=14)": 47.87307}},
+                      {"symbol": "AAPL", "triggered_at": "2026-11-20", "values": {"earnings.earnings.0.surprise_prc": 6.06, "rsi(1day,time_period=14)": 46.44632}}
+                    ]}
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`days` is out of range, the rule uses an intraday indicator, or Twelve Data rejected a parameter the rule passes through to it.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "examples": {
+                  "badDays": {"value": {"error": "days: must be a whole number between 1 and 365"}},
+                  "intradayIndicator": {"value": {"error": "backtest runs on daily candles; this rule uses an intraday indicator (rsi 5min) and can only be evaluated on the stream"}},
+                  "rejectedByTwelveData": {"value": {"error": "twelve data rejected the request: One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1). Please increase this value."}}
+                }
+              }
+            }
+          },
+          "404": {"$ref": "#/components/responses/RuleNotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "502": {
+            "description": "Twelve Data could not be reached or answered with an error. The message starts with `twelve data: `. Retry later.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"}
+              }
+            }
+          },
+          "503": {
+            "description": "The data could not be fetched in time within the credit limit (100 seconds), or the engine has no Twelve Data key. What was fetched is cached, so a retry resumes where this request stopped.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "examples": {
+                  "tooSlow": {"value": {"error": "backtest did not finish in time; the data is still being fetched within the credit limit, retry shortly"}},
+                  "noKey": {"value": {"error": "TWELVEDATA_API_KEY is not configured"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/users/{user_id}/alerts": {
+      "parameters": [{"$ref": "#/components/parameters/UserID"}],
+      "get": {
+        "tags": ["alerts"],
+        "operationId": "listAlerts",
+        "summary": "List the user's alerts",
+        "description": "Alerts whose `detected_at` is at or after `since`, oldest first (by `detected_at`, then in the order they were written). To follow the alerts, poll with `since` set to the `detected_at` of the newest alert already seen and drop the `alert_id`s seen before: the bound is inclusive. An alert is readable as soon as the tick that fired it has been processed; alerts of a deleted rule stay.",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Lower bound for `detected_at`, inclusive. Without it every alert of the user is returned. Besides RFC 3339 the engine accepts a time without a zone and a date alone, both read as UTC.",
+            "required": false,
+            "schema": {"type": "string", "format": "date-time"},
+            "example": "2026-12-12T15:00:00Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The alerts. No alert is an empty array.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/AlertList"},
+                "example": {"alerts": [
+                  {
+                    "alert_id": "a_6b00d2b21676bc3e5a9a",
+                    "rule_id": "r_240462c5ddb7b1b4",
+                    "symbol": "EVAL:A",
+                    "triggered_at": "2026-12-12T15:00:00.480Z",
+                    "detected_at": "2026-12-12T12:21:59.787787Z",
+                    "values": {"price": 1.0852}
+                  }
+                ]}
+              }
+            }
+          },
+          "400": {
+            "description": "`since` is not a time.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "example": {"error": "since: \"yesterday\" is not an RFC 3339 time, e.g. 2026-12-12T15:00:00Z"}
+              }
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/eval/ticks": {
+      "post": {
+        "tags": ["eval"],
+        "operationId": "submitEvalTicks",
+        "summary": "Feed ticks for EVAL: symbols",
+        "description": "Hands a batch of ticks to the engine, which treats them exactly like ticks from the live stream: the same candles, indicators, rule checks and alerts. The `200` is sent only after every tick of the batch has been checked against the rules and its alerts are stored, so `GET /users/{user_id}/alerts` shows them right away.\n\nA batch is all or nothing: the whole batch is validated first, and on `400` no tick of it is applied. Ticks of one symbol must come in timestamp order, across batches too; an equal timestamp is accepted, an earlier one is a `400`. Only symbols that start with `EVAL:` are accepted. The state of `EVAL:` symbols survives a restart. The endpoint is public and needs no token.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/TickBatch"},
+              "example": {"ticks": [
+                {"symbol": "EVAL:A", "price": 1.0849, "timestamp": "2026-12-12T15:00:00.120Z"},
+                {"symbol": "EVAL:A", "price": 1.0852, "timestamp": "2026-12-12T15:00:00.480Z"}
+              ]}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Every tick was applied and its alerts are stored. An empty `ticks` array is accepted with 0.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/TicksAccepted"},
+                "example": {"accepted": 2}
+              }
+            }
+          },
+          "400": {
+            "description": "A tick is malformed, is not for an `EVAL:` symbol or is out of order. Nothing of the batch was applied. The message starts with the tick's position.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "examples": {
+                  "outOfOrder": {"value": {"error": "ticks[1]: EVAL:A timestamp 2026-12-12T15:00:00.100Z is before the previous tick"}},
+                  "notAnEvalSymbol": {"value": {"error": "ticks[0].symbol: \"EUR/USD\" is not an EVAL: symbol; this endpoint only accepts symbols starting with \"EVAL:\""}}
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 16 MiB.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "example": {"error": "request body too large"}
+              }
+            }
+          },
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {
+            "description": "The engine did not answer before the request ended. Whether the batch was applied is unknown; read the alerts before sending it again.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "example": {"error": "engine did not answer in time"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/meta": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getMeta",
+        "summary": "What the rule language offers",
+        "description": "The operands, operators, intervals and indicators this engine accepts, read from the registries its validator uses. It never changes while the engine runs.",
+        "responses": {
+          "200": {
+            "description": "The rule language. `api_indicators` is shortened in this example; the real list has every Twelve Data indicator.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Meta"},
+                "example": {
+                  "operands": ["field", "indicator", "price", "value"],
+                  "operators": [
+                    {"name": "crosses_above", "crossing": true},
+                    {"name": "crosses_below", "crossing": true},
+                    {"name": "gt", "crossing": false},
+                    {"name": "gte", "crossing": false},
+                    {"name": "lt", "crossing": false},
+                    {"name": "lte", "crossing": false}
+                  ],
+                  "intervals": {"stream": ["1min", "5min", "15min", "30min", "1h"], "daily": "1day"},
+                  "stream_indicators": [
+                    {
+                      "name": "bbands",
+                      "outputs": ["upper_band", "middle_band", "lower_band"],
+                      "default_output": "upper_band",
+                      "params": [
+                        {"name": "time_period", "default": 20, "integer": true, "min": 1, "max": 800},
+                        {"name": "sd", "default": 2, "integer": false, "min": 0, "max": 100}
+                      ],
+                      "fixed": [{"name": "series_type", "value": "close"}, {"name": "ma_type", "value": "SMA"}]
+                    },
+                    {
+                      "name": "rsi",
+                      "outputs": ["rsi"],
+                      "default_output": "rsi",
+                      "params": [{"name": "time_period", "default": 14, "integer": true, "min": 1, "max": 800}],
+                      "fixed": [{"name": "series_type", "value": "close"}]
+                    }
+                  ],
+                  "api_indicators": [
+                    {"name": "adx", "outputs": ["adx"], "default_output": "adx", "summary": "Average directional index"},
+                    {"name": "macd", "outputs": ["macd", "macd_signal", "macd_hist"], "default_output": "macd", "summary": "Moving average convergence divergence"}
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getStatus",
+        "summary": "State of the live price stream and of the credit limiter",
+        "responses": {
+          "200": {
+            "description": "The engine's state.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Status"},
+                "examples": {
+                  "streamOff": {
+                    "summary": "A local engine with the live stream switched off",
+                    "value": {
+                      "stream": {
+                        "enabled": false,
+                        "disabled_reason": "STREAM_ENABLED is false",
+                        "connected": false,
+                        "connected_since": null,
+                        "reconnects": 0,
+                        "last_event": null,
+                        "wanted": 0,
+                        "subscribed": [],
+                        "refused": [],
+                        "client_messages": 0,
+                        "last_error": "",
+                        "last_notice": "",
+                        "last_notice_at": null
+                      },
+                      "credits": {
+                        "per_minute": 60,
+                        "used_this_minute": 6,
+                        "waiting": {"background": 0, "interactive": 0, "warmup": 0},
+                        "paused_until": null,
+                        "requests": 7,
+                        "cache_hits": 1,
+                        "rate_limited": 0
+                      }
+                    }
+                  },
+                  "connected": {
+                    "summary": "A connected stream; no Twelve Data REST calls are configured",
+                    "value": {
+                      "stream": {
+                        "enabled": true,
+                        "disabled_reason": "",
+                        "connected": true,
+                        "connected_since": "2026-12-12T11:00:00.000Z",
+                        "reconnects": 3,
+                        "last_event": "2026-12-12T11:00:05.250Z",
+                        "wanted": 3,
+                        "subscribed": ["BTC/USD", "EUR/USD"],
+                        "refused": ["NOPE"],
+                        "client_messages": 17,
+                        "last_error": "",
+                        "last_notice": "",
+                        "last_notice_at": null
+                      },
+                      "credits": null
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getHealth",
+        "summary": "Liveness",
+        "responses": {
+          "200": {
+            "description": "The engine answers HTTP.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Health"},
+                "example": {"status": "ok"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getOpenAPI",
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 description of the engine's API.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "description": "An OpenAPI 3.1 document."}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getPage",
+        "summary": "The trader's page",
+        "description": "A page for people: a rule builder, the active rules and a live feed of alerts. It uses only the endpoints described here.",
+        "responses": {
+          "200": {
+            "description": "The page.",
+            "content": {
+              "text/html": {"schema": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "/assets/{file}": {
+      "get": {
+        "tags": ["engine"],
+        "operationId": "getPageAsset",
+        "summary": "A style sheet, script or icon of the trader's page",
+        "parameters": [
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "description": "The file's name as the page refers to it.",
+            "schema": {"type": "string"},
+            "example": "app.css"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file.",
+            "content": {
+              "text/css": {"schema": {"type": "string"}},
+              "text/javascript": {"schema": {"type": "string"}},
+              "image/svg+xml": {"schema": {"type": "string"}}
+            }
+          },
+          "404": {
+            "description": "The page has no such file.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"},
+                "example": {"error": "no such endpoint: GET /assets/nope.css"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "UserID": {
+        "name": "user_id",
+        "in": "path",
+        "required": true,
+        "description": "Any non-empty string. Users are implicit: the first request with an id creates that user's empty world.",
+        "schema": {"type": "string", "minLength": 1},
+        "example": "trader-7f3a"
+      },
+      "RuleID": {
+        "name": "rule_id",
+        "in": "path",
+        "required": true,
+        "description": "The `rule_id` returned when the rule was created.",
+        "schema": {"type": "string"},
+        "example": "r_0f03e861354082ce"
+      }
+    },
+    "responses": {
+      "RuleNotFound": {
+        "description": "The user has no such rule. The answer is the same for a rule of another user.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"},
+            "example": {"error": "rule \"r_nope\" not found for user \"docs-agent\""}
+          }
+        }
+      },
+      "InternalError": {
+        "description": "The engine failed; the cause is in its log, not in the response.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"},
+            "example": {"error": "internal error"}
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "The body of every response that is not a success.",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "`<path>: <what to fix>`. For a rule, the path is the JSON path of the offending element in the request body.",
+            "examples": ["condition.all[1].left.indicator.interval: unsupported interval \"13min\"; supported: 1min, 5min, 15min, 30min, 1h, 1day"]
+          }
+        }
+      },
+      "Timestamp": {
+        "type": "string",
+        "format": "date-time",
+        "description": "RFC 3339 in UTC with a `Z` suffix and exactly 3 fractional digits, or exactly 6 when the time has microseconds.",
+        "examples": ["2026-12-12T15:00:00.480Z", "2026-12-12T12:21:59.787787Z"]
+      },
+      "RuleRequest": {
+        "type": "object",
+        "description": "A rule to create. Keys other than these three are ignored.",
+        "required": ["symbols", "condition"],
+        "properties": {
+          "name": {
+            "type": ["string", "null"],
+            "description": "Free text for people. Optional; missing or `null` is stored as an empty string."
+          },
+          "symbols": {
+            "type": "array",
+            "minItems": 1,
+            "description": "The instruments the rule watches, each on its own. Twelve Data symbols (`EUR/USD`, `BTC/USD`, `AAPL`), or `EVAL:` symbols that get ticks only from `POST /eval/ticks`. Surrounding spaces are removed and repeats are dropped; the spelling is otherwise kept.",
+            "items": {"type": "string", "minLength": 1},
+            "examples": [["EUR/USD"], ["AAPL", "MSFT"], ["EVAL:A"]]
+          },
+          "condition": {"$ref": "#/components/schemas/Condition"}
+        }
+      },
+      "RuleCreated": {
+        "type": "object",
+        "required": ["rule_id"],
+        "properties": {
+          "rule_id": {"type": "string", "description": "`r_` and 16 hexadecimal characters.", "examples": ["r_0f03e861354082ce"]}
+        }
+      },
+      "Rule": {
+        "type": "object",
+        "description": "A stored rule.",
+        "required": ["rule_id", "name", "symbols", "condition"],
+        "properties": {
+          "rule_id": {"type": "string", "examples": ["r_0f03e861354082ce"]},
+          "name": {"type": "string", "description": "Empty when the rule was created without a name."},
+          "symbols": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+          "condition": {"$ref": "#/components/schemas/Condition"}
+        }
+      },
+      "RuleList": {
+        "type": "object",
+        "required": ["rules"],
+        "properties": {
+          "rules": {"type": "array", "items": {"$ref": "#/components/schemas/Rule"}}
+        }
+      },
+      "Condition": {
+        "description": "One node of the condition tree: `all`, `any` or a comparison. A node has exactly one of these forms; `all` and `any` cannot share an object with each other or with `left`/`op`/`right`. Nodes nest to any depth. Keys other than `all`, `any`, `left`, `op` and `right` are ignored.",
+        "oneOf": [
+          {"$ref": "#/components/schemas/All"},
+          {"$ref": "#/components/schemas/Any"},
+          {"$ref": "#/components/schemas/Comparison"}
+        ],
+        "examples": [
+          {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}},
+          {"all": [
+            {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}},
+            {"any": [
+              {"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}}, "op": "lt", "right": {"value": 40}},
+              {"left": {"indicator": {"name": "roc", "interval": "1h"}}, "op": "gt", "right": {"value": 0.5}}
+            ]}
+          ]}
+        ]
+      },
+      "All": {
+        "type": "object",
+        "description": "AND: true when every child is true.",
+        "required": ["all"],
+        "properties": {
+          "all": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/Condition"}}
+        }
+      },
+      "Any": {
+        "type": "object",
+        "description": "OR: true when at least one child is true.",
+        "required": ["any"],
+        "properties": {
+          "any": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/Condition"}}
+        }
+      },
+      "Comparison": {
+        "type": "object",
+        "description": "`left op right`. False whenever either side has no value.",
+        "required": ["left", "op", "right"],
+        "properties": {
+          "left": {"$ref": "#/components/schemas/Operand"},
+          "op": {"$ref": "#/components/schemas/Operator"},
+          "right": {"$ref": "#/components/schemas/Operand"}
+        }
+      },
+      "Operator": {
+        "type": "string",
+        "enum": ["crosses_above", "crosses_below", "gt", "gte", "lt", "lte"],
+        "description": "`gt` (>), `gte` (>=), `lt` (<), `lte` (<=) compare the current values of both sides. `crosses_above` is true only when `left <= right` held on the previous tick or candle and `left > right` holds on this one; `crosses_below` when `left >= right` held and `left < right` holds. A crossing needs a previous tick or candle, so it cannot fire on a rule's first evaluation for a symbol. The comparisons are exact, without a tolerance."
+      },
+      "Operand": {
+        "type": "object",
+        "description": "One side of a comparison: an object with exactly one key, which names the kind of operand.",
+        "minProperties": 1,
+        "maxProperties": 1,
+        "propertyNames": {"enum": ["field", "indicator", "price", "value"]},
+        "oneOf": [
+          {"$ref": "#/components/schemas/ValueOperand"},
+          {"$ref": "#/components/schemas/PriceOperand"},
+          {"$ref": "#/components/schemas/IndicatorOperand"},
+          {"$ref": "#/components/schemas/FieldOperand"}
+        ]
+      },
+      "ValueOperand": {
+        "type": "object",
+        "description": "A constant.",
+        "required": ["value"],
+        "properties": {
+          "value": {"type": "number", "description": "A JSON number; a number in a string is rejected."}
+        },
+        "examples": [{"value": 1.085}]
+      },
+      "PriceOperand": {
+        "type": "object",
+        "description": "The symbol's price: the latest tick in a stream rule, the close of the latest closed daily candle in a daily rule and in backtest.",
+        "required": ["price"],
+        "properties": {
+          "price": {"description": "Carries no information; write `{}`. Any value is accepted."}
+        },
+        "examples": [{"price": {}}]
+      },
+      "IndicatorOperand": {
+        "type": "object",
+        "description": "A technical indicator on closed candles of one interval.",
+        "required": ["indicator"],
+        "properties": {
+          "indicator": {"$ref": "#/components/schemas/Indicator"}
+        },
+        "examples": [
+          {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}},
+          {"indicator": {"name": "macd", "interval": "1day", "output": "macd_signal"}}
+        ]
+      },
+      "FieldOperand": {
+        "type": "object",
+        "description": "A number from a Twelve Data fundamentals endpoint. It makes the rule a daily rule.",
+        "required": ["field"],
+        "properties": {
+          "field": {"$ref": "#/components/schemas/FieldPath"}
+        },
+        "examples": [
+          {"field": "statistics.valuations_metrics.trailing_pe"},
+          {"field": "earnings.earnings.0.surprise_prc"}
+        ]
+      },
+      "FieldPath": {
+        "type": "string",
+        "pattern": "^[a-z0-9_]+(\\.[^.]+)+$",
+        "description": "`<endpoint>.<path>`: the Twelve Data endpoint (`statistics`, `earnings`, `income_statement`, `balance_sheet`, `cash_flow` and so on; lower-case letters, digits and `_`), then the path inside its JSON response, with segments joined by dots. A segment that is a number is an array index, and `0` is the first element, which for reports is the latest one. The path is resolved from the root of the response and, when its first step is not there, from the object named like the endpoint, so `statistics.valuations_metrics.trailing_pe` works although the response wraps everything in `statistics`. The value is the current one, so in backtest it is the same for every day. A path that leads nowhere, to `null` or to something that is not a number does not exist for that symbol, and every comparison with it is false.",
+        "examples": [
+          "statistics.valuations_metrics.trailing_pe",
+          "earnings.earnings.0.surprise_prc",
+          "income_statement.income_statement.1.sales"
+        ]
+      },
+      "Indicator": {
+        "type": "object",
+        "description": "`name`, `interval`, an optional `output`, and the indicator's parameters as further keys of the same object.\n\n**On a stream interval** (`1min`, `5min`, `15min`, `30min`, `1h`) the engine computes the indicator itself from candles it builds from ticks. Only the stream indicators are available (`GET /meta`, `stream_indicators`: `bbands`, `ema`, `macd`, `roc`, `rsi`, `sma`), each with the numeric parameters listed there; a parameter that is left out takes its default, an unknown parameter or a value outside its bounds is a `400`. A numeric parameter may also be written as a string holding the number. `series_type` is accepted only as `close` (and `ma_type` of `bbands` only as `SMA`), because ticks carry one price.\n\n**On `1day`** the indicator comes from the Twelve Data API. Every Twelve Data indicator is accepted (`GET /meta`, `api_indicators`); an unknown name is a `400`. The parameters are passed to the API as they are and are not validated when the rule is created: a parameter the API rejects surfaces as a `400` of `backtest`, in the API's words.\n\n**`output`** picks one line of an indicator that has several, by its key in the API response: `macd`, `macd_signal`, `macd_hist` for `macd`; `upper_band`, `middle_band`, `lower_band` for `bbands`. Without it the rule uses the line named like the indicator, or else the indicator's first line (`macd`, `upper_band`); `GET /meta` gives it as `default_output`. An unknown `output` is a `400` that lists the lines.\n\nAn indicator has no value until its series is long enough; until then every comparison with it is false. Percentage change over a window is `roc`.",
+        "required": ["name", "interval"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The indicator's name as in the Twelve Data API, lower case.",
+            "examples": ["rsi", "sma", "macd", "bbands", "roc", "ema"]
+          },
+          "interval": {"$ref": "#/components/schemas/Interval"},
+          "output": {
+            "type": "string",
+            "description": "The line to read, for an indicator with several.",
+            "examples": ["macd_signal", "lower_band"]
+          }
+        },
+        "additionalProperties": {
+          "type": ["number", "string", "boolean"],
+          "description": "An indicator parameter, e.g. `time_period`, `fast_period`, `sd`, `series_type`."
+        },
+        "examples": [
+          {"name": "rsi", "interval": "5min", "time_period": 14},
+          {"name": "macd", "interval": "1day", "output": "macd_signal"},
+          {"name": "bbands", "interval": "1h", "time_period": 20, "sd": 2, "output": "lower_band"},
+          {"name": "sma", "interval": "1day", "time_period": 20}
+        ]
+      },
+      "Interval": {
+        "type": "string",
+        "enum": ["1min", "5min", "15min", "30min", "1h", "1day"],
+        "description": "The candle size of an indicator. `1min`, `5min`, `15min`, `30min` and `1h` are stream intervals, aligned to the UTC epoch; `1day` is the interval of daily rules. One rule uses either stream intervals or `1day`, never both. Any other interval is a `400` that lists these."
+      },
+      "StreamInterval": {
+        "type": "string",
+        "enum": ["1min", "5min", "15min", "30min", "1h"],
+        "description": "An interval the engine builds candles for from ticks."
+      },
+      "StreamIndicatorName": {
+        "type": "string",
+        "enum": ["bbands", "ema", "macd", "roc", "rsi", "sma"],
+        "description": "An indicator the engine computes from the stream."
+      },
+      "Alert": {
+        "type": "object",
+        "description": "One firing of a rule for one symbol.",
+        "required": ["alert_id", "rule_id", "symbol", "triggered_at", "detected_at", "values"],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Derived from the rule, the symbol and the rule's count of firings for it, so one firing always has the same id.",
+            "examples": ["a_6b00d2b21676bc3e5a9a"]
+          },
+          "rule_id": {"type": "string", "examples": ["r_240462c5ddb7b1b4"]},
+          "symbol": {"type": "string", "examples": ["EVAL:A"]},
+          "triggered_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "The time of the tick that fired the rule, not the moment of detection. For an `EVAL:` symbol it is exactly the tick's `timestamp`, so it can lie far from `detected_at` in either direction."
+          },
+          "detected_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the engine detected the firing and stored the alert, by its own clock. `since` filters on this time, and `detected_at - triggered_at` is the engine's latency for a live symbol."
+          },
+          "values": {"$ref": "#/components/schemas/Values"}
+        }
+      },
+      "AlertList": {
+        "type": "object",
+        "required": ["alerts"],
+        "properties": {
+          "alerts": {"type": "array", "items": {"$ref": "#/components/schemas/Alert"}}
+        }
+      },
+      "Values": {
+        "type": "object",
+        "description": "The values of the rule's operands at the moment of firing, by operand label. Constants are left out, and so is an operand that had no value. Labels: `price`; an indicator as `name(interval,param=value,...)` with `.output` after the name when the line is not the one named like the indicator, e.g. `rsi(5min,time_period=14)` or `macd.macd_signal(1day)`; a field as its path.",
+        "additionalProperties": {"type": "number"},
+        "examples": [
+          {"price": 1.0852},
+          {"price": 349.51001, "sma(1day,time_period=20)": 342.9105},
+          {"macd(1day)": 3.35334, "macd.macd_signal(1day)": 2.87643}
+        ]
+      },
+      "BacktestAlert": {
+        "type": "object",
+        "description": "One firing found by a backtest. It is not stored and has no `alert_id`.",
+        "required": ["symbol", "triggered_at", "values"],
+        "properties": {
+          "symbol": {"type": "string", "examples": ["AAPL"]},
+          "triggered_at": {
+            "type": "string",
+            "format": "date",
+            "description": "The date of the daily candle on which the rule fired, `YYYY-MM-DD`.",
+            "examples": ["2026-11-11"]
+          },
+          "values": {"$ref": "#/components/schemas/Values"}
+        }
+      },
+      "BacktestResult": {
+        "type": "object",
+        "required": ["alerts"],
+        "properties": {
+          "alerts": {"type": "array", "items": {"$ref": "#/components/schemas/BacktestAlert"}}
+        }
+      },
+      "Tick": {
+        "type": "object",
+        "description": "One price observation of an `EVAL:` symbol.",
+        "required": ["symbol", "price", "timestamp"],
+        "properties": {
+          "symbol": {"type": "string", "pattern": "^EVAL:", "examples": ["EVAL:A"]},
+          "price": {"type": "number", "examples": [1.0849]},
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339. Not earlier than the symbol's previous tick.",
+            "examples": ["2026-12-12T15:00:00.120Z"]
+          }
+        }
+      },
+      "TickBatch": {
+        "type": "object",
+        "required": ["ticks"],
+        "properties": {
+          "ticks": {"type": "array", "items": {"$ref": "#/components/schemas/Tick"}}
+        }
+      },
+      "TicksAccepted": {
+        "type": "object",
+        "required": ["accepted"],
+        "properties": {
+          "accepted": {"type": "integer", "description": "The number of ticks in the batch; all of them were applied."}
+        }
+      },
+      "Meta": {
+        "type": "object",
+        "description": "The rule language as the engine's registries define it.",
+        "required": ["operands", "operators", "intervals", "stream_indicators", "api_indicators"],
+        "properties": {
+          "operands": {
+            "type": "array",
+            "description": "The keys an operand object can have, sorted.",
+            "items": {"type": "string"}
+          },
+          "operators": {
+            "type": "array",
+            "description": "Sorted by name.",
+            "items": {
+              "type": "object",
+              "required": ["name", "crossing"],
+              "properties": {
+                "name": {"$ref": "#/components/schemas/Operator"},
+                "crossing": {"type": "boolean", "description": "True for an operator that compares the previous tick or candle with the current one."}
+              }
+            }
+          },
+          "intervals": {
+            "type": "object",
+            "required": ["stream", "daily"],
+            "properties": {
+              "stream": {
+                "type": "array",
+                "description": "The intervals of stream indicators, shortest first.",
+                "items": {"$ref": "#/components/schemas/StreamInterval"}
+              },
+              "daily": {"type": "string", "const": "1day", "description": "The interval of daily rules."}
+            }
+          },
+          "stream_indicators": {
+            "type": "array",
+            "description": "The indicators available on stream intervals, sorted by name.",
+            "items": {
+              "type": "object",
+              "required": ["name", "outputs", "default_output", "params", "fixed"],
+              "properties": {
+                "name": {"$ref": "#/components/schemas/StreamIndicatorName"},
+                "outputs": {"type": "array", "description": "The indicator's lines, in the API's order.", "items": {"type": "string"}},
+                "default_output": {"type": "string", "description": "The line a rule reads when it names no `output`."},
+                "params": {
+                  "type": "array",
+                  "description": "The numeric parameters, in the indicator's own order.",
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "default", "integer", "min", "max"],
+                    "properties": {
+                      "name": {"type": "string"},
+                      "default": {"type": "number", "description": "The value used when the rule leaves the parameter out."},
+                      "integer": {"type": "boolean", "description": "True when the value must be a whole number."},
+                      "min": {"type": "number", "description": "Inclusive lower bound."},
+                      "max": {"type": "number", "description": "Inclusive upper bound."}
+                    }
+                  }
+                },
+                "fixed": {
+                  "type": "array",
+                  "description": "Parameters that are accepted with this one value only.",
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "value"],
+                    "properties": {
+                      "name": {"type": "string"},
+                      "value": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "api_indicators": {
+            "type": "array",
+            "description": "The Twelve Data indicators available on `1day`, sorted by name.",
+            "items": {
+              "type": "object",
+              "required": ["name", "outputs", "default_output", "summary"],
+              "properties": {
+                "name": {"type": "string"},
+                "outputs": {"type": "array", "description": "The indicator's lines, in the API's order.", "items": {"type": "string"}},
+                "default_output": {"type": "string", "description": "The line a rule reads when it names no `output`."},
+                "summary": {"type": "string", "description": "What the indicator is, in a few words."}
+              }
+            }
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "required": ["stream", "credits"],
+        "properties": {
+          "stream": {
+            "type": "object",
+            "description": "The live price stream (Twelve Data WebSocket).",
+            "required": ["enabled", "disabled_reason", "connected", "connected_since", "reconnects", "last_event", "wanted", "subscribed", "refused", "client_messages", "last_error", "last_notice", "last_notice_at"],
+            "properties": {
+              "enabled": {"type": "boolean", "description": "False when the engine runs without the live stream; `EVAL:` symbols work regardless."},
+              "disabled_reason": {"type": "string", "description": "Why the stream is off; empty when it is enabled."},
+              "connected": {"type": "boolean"},
+              "connected_since": {"oneOf": [{"$ref": "#/components/schemas/Timestamp"}, {"type": "null"}], "description": "`null` while not connected."},
+              "reconnects": {"type": "integer", "description": "Successful connects after the first."},
+              "last_event": {"oneOf": [{"$ref": "#/components/schemas/Timestamp"}, {"type": "null"}], "description": "When the last price event arrived; `null` if none has."},
+              "wanted": {"type": "integer", "description": "How many live symbols have rules."},
+              "subscribed": {"type": "array", "items": {"type": "string"}, "description": "Symbols the server confirmed on this connection, sorted."},
+              "refused": {"type": "array", "items": {"type": "string"}, "description": "Symbols the server rejected on this connection, sorted. Rules on them get no ticks."},
+              "client_messages": {"type": "integer", "description": "Messages sent to the server on this connection."},
+              "last_error": {"type": "string", "description": "The last connection error; empty if none."},
+              "last_notice": {"type": "string", "description": "The last message of the server the engine did not expect; empty if none."},
+              "last_notice_at": {"oneOf": [{"$ref": "#/components/schemas/Timestamp"}, {"type": "null"}]}
+            }
+          },
+          "credits": {
+            "description": "The Twelve Data REST budget; `null` when no API key is configured and the engine makes no REST calls.",
+            "oneOf": [
+              {"type": "null"},
+              {
+                "type": "object",
+                "required": ["per_minute", "used_this_minute", "waiting", "paused_until", "requests", "cache_hits", "rate_limited"],
+                "properties": {
+                  "per_minute": {"type": "integer", "description": "Credits the engine may spend per UTC clock minute."},
+                  "used_this_minute": {"type": "integer"},
+                  "waiting": {
+                    "type": "object",
+                    "description": "Requests waiting for a credit, by class: `interactive` (backtests), `warmup` (stream indicators), `background`.",
+                    "additionalProperties": {"type": "integer"}
+                  },
+                  "paused_until": {"oneOf": [{"$ref": "#/components/schemas/Timestamp"}, {"type": "null"}], "description": "Set while a `429` from Twelve Data keeps the engine from spending credits."},
+                  "requests": {"type": "integer", "description": "REST requests sent since the engine started; each cost a credit."},
+                  "cache_hits": {"type": "integer", "description": "Calls answered from the cache since the engine started."},
+                  "rate_limited": {"type": "integer", "description": "`429` answers received since the engine started."}
+                }
+              }
+            ]
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {"type": "string", "const": "ok"}
+        }
+      }
+    }
+  }
+}
