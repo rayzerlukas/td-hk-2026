@@ -50,10 +50,10 @@ restart check), `engine-logs` prints its recent logs.
 The engine keeps a map from symbol to that symbol's state, and each symbol holds
 the list of rules bound to it. A tick costs one map lookup; then only the rules
 of that symbol are evaluated, each as a walk over a small compiled tree. The
-total number of rules or symbols does not enter the cost of a tick. Evaluation
-does not allocate; with 1,000 rules on one symbol a tick takes about 21 µs
-(30 µs when the rules read indicators), and closing a candle with 50 indicators
-on it takes about 2 µs.
+total number of rules or symbols does not enter the cost of a tick. Evaluating
+a rule that does not fire does not allocate; with 1,000 rules on one symbol a
+tick takes about 21 µs (30 µs when the rules read indicators), and closing a
+candle with 50 indicators on it takes about 2 µs.
 
 All stream state belongs to one goroutine that reads ticks, rule creations and
 rule deletions from one bounded queue. Ticks from the WebSocket and ticks from
@@ -105,8 +105,8 @@ Every REST call goes through one client with one limiter and one cache.
   candles of a price-only rule, and one call per fundamentals endpoint and
   symbol. The public daily and fundamentals evals (16 rules) cost 15 credits on
   a cold cache and 0 afterwards.
-- The WebSocket is one connection; subscriptions are sent as one message per
-  change of the symbol set, and it uses no API credits.
+- The WebSocket is one connection; a change of the symbol set is sent as one
+  subscribe and one unsubscribe message, and it uses no API credits.
 
 ## Rule semantics worth knowing
 
@@ -124,7 +124,8 @@ Where the task left a choice, the engine does this, and says so in its errors:
   arrival is `triggered_at`; the minute decides the candle. An event with an
   older minute is a correction to a closed candle, never a new price.
 - **Multi-line indicators** take `output` (`macd_signal`, `lower_band`, ...);
-  without it the first line is used. An unknown `output` is a `400`.
+  without it the line named like the indicator is used if there is one
+  (`macd`), otherwise the first (`upper_band`). An unknown `output` is a `400`.
 - **Funds have no company reports.** For an instrument the API types as ETF,
   `earnings`, `income_statement`, `balance_sheet` and `cash_flow` do not exist,
   as the task defines, although the live API returns rows for them.
