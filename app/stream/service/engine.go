@@ -43,8 +43,9 @@ const (
 // handle because its loop has ended.
 var ErrStopped = errors.New("stream engine has stopped")
 
-// Engine evaluates stream rules on ticks. Load it, start Run in a goroutine,
-// then use Submit, Create, Delete, Warm and Rewarm from any goroutine.
+// Engine evaluates stream rules on ticks and news rules on news items. Load
+// it, start Run in a goroutine, then use Submit, News, Create, Delete, Warm
+// and Rewarm from any goroutine.
 type Engine struct {
 	db     *storage.DB
 	rules  *rulerepo.Repository
@@ -68,6 +69,15 @@ type Engine struct {
 	onLive    func(symbols []string)
 	live      []string
 	liveStale bool
+
+	// news holds the news rules of each symbol, in rule creation order. They
+	// are bound here and not in symbols: a news rule reads no ticks, so it
+	// must not make its symbol live. onNews, newsSymbols and newsStale are to
+	// the news symbols what onLive, live and liveStale are to the live ones.
+	news        map[string][]*entry
+	onNews      func(symbols []string)
+	newsSymbols []string
+	newsStale   bool
 
 	// intervals are the candle sizes of the rule language, shortest first.
 	intervals []candle.Interval
@@ -119,6 +129,7 @@ func New(db *storage.DB, rules *rulerepo.Repository, alerts *alertrepo.Repositor
 		stopped: make(chan struct{}),
 		table:   map[string]*entry{},
 		symbols: map[string]*symbolState{},
+		news:    map[string][]*entry{},
 	}
 	for _, name := range condition.StreamIntervals() {
 		// An interval of the rule language that no candle can be built on
@@ -175,6 +186,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		// Before the replies, so that the stream has been told about a new
 		// rule's symbols by the time the rule's creator hears it exists.
 		e.publishLive(false)
+		e.publishNews(false)
 		e.publishWarmups()
 		for i, env := range group {
 			env.reply <- replies[i]
