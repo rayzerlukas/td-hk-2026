@@ -212,9 +212,7 @@ func TestMigrate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db := openTest(t, t.TempDir())
 			// Reset to an empty schema so the test drives every step itself.
-			if _, err := db.writer.Exec(`DROP TABLE rules; PRAGMA user_version = 0`); err != nil {
-				t.Fatalf("reset schema: %v", err)
-			}
+			resetSchema(t, db.writer)
 			for i, steps := range tt.steps {
 				applied, err := migrate(ctx, db.writer, steps)
 				if err != nil {
@@ -232,6 +230,66 @@ func TestMigrate(t *testing.T) {
 				t.Errorf("user_version = %d, want %d", version, tt.wantVersion)
 			}
 		})
+	}
+}
+
+// resetSchema drops every table and returns db to version 0.
+func resetSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	// sqlite_sequence belongs to SQLite and cannot be dropped.
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("list tables: %v", err)
+		}
+		tables = append(tables, name)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	for _, name := range tables {
+		if _, err := db.Exec(`DROP TABLE ` + name); err != nil {
+			t.Fatalf("drop %s: %v", name, err)
+		}
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset version: %v", err)
+	}
+}
+
+// TestMigrateKeepsDeployedRules upgrades a database as the first release left
+// it: the rules it holds must still be there next to the new tables.
+func TestMigrateKeepsDeployedRules(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t, t.TempDir())
+	resetSchema(t, db.writer)
+	if _, err := migrate(ctx, db.writer, migrations[:1]); err != nil {
+		t.Fatalf("migrate to version 1: %v", err)
+	}
+	if err := db.Update(ctx, func(tx *sql.Tx) error { return insertRule(ctx, tx, "deployed") }); err != nil {
+		t.Fatalf("insert rule: %v", err)
+	}
+
+	applied, err := migrate(ctx, db.writer, migrations)
+	if err != nil {
+		t.Fatalf("migrate to latest: %v", err)
+	}
+	if want := len(migrations) - 1; applied != want {
+		t.Errorf("applied %d steps, want %d", applied, want)
+	}
+	if n := countRules(t, db); n != 1 {
+		t.Errorf("rules after upgrade = %d, want 1", n)
+	}
+	for _, table := range []string{"alerts", "rule_state", "symbol_state"} {
+		var n int
+		if err := db.Reader().QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
+			t.Errorf("table %s after upgrade: %v", table, err)
+		}
 	}
 }
 

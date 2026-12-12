@@ -22,6 +22,39 @@ var migrations = []string{
 		created_at INTEGER NOT NULL -- unix nanoseconds, UTC
 	);
 	CREATE INDEX rules_by_user ON rules (user_id, seq);`,
+
+	`CREATE TABLE alerts (
+		seq          INTEGER PRIMARY KEY AUTOINCREMENT, -- write order
+		-- Derived from (rule, symbol, fire counter): a firing that is written
+		-- twice is one row.
+		alert_id     TEXT NOT NULL UNIQUE,
+		user_id      TEXT NOT NULL,
+		rule_id      TEXT NOT NULL,
+		symbol       TEXT NOT NULL,
+		triggered_at INTEGER NOT NULL, -- unix nanoseconds
+		detected_at  INTEGER NOT NULL, -- unix nanoseconds
+		vals         TEXT NOT NULL     -- JSON object: label → number
+	);
+	CREATE INDEX alerts_by_user ON alerts (user_id, detected_at, seq);
+
+	-- The fire state of one rule on one symbol. A row exists once the rule
+	-- has been evaluated for the symbol; it commits together with the alert
+	-- it explains.
+	CREATE TABLE rule_state (
+		rule_id TEXT NOT NULL,
+		symbol  TEXT NOT NULL,
+		active  INTEGER NOT NULL, -- 1 while the condition is true: it fired and has not been false since
+		seen    INTEGER NOT NULL, -- 1 once evaluated: from then on the rule has a previous tick
+		fires   INTEGER NOT NULL, -- how many times it has fired
+		PRIMARY KEY (rule_id, symbol)
+	) WITHOUT ROWID;
+
+	-- The last tick of every symbol whose ticks cannot be had again (EVAL:).
+	CREATE TABLE symbol_state (
+		symbol     TEXT PRIMARY KEY,
+		last_time  INTEGER NOT NULL, -- unix nanoseconds
+		last_price REAL NOT NULL
+	) WITHOUT ROWID;`,
 }
 
 // migrate brings db up to len(steps) and reports how many steps it applied.
