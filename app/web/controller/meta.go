@@ -22,6 +22,14 @@ type metaBody struct {
 	Intervals        intervalsMeta         `json:"intervals"`
 	StreamIndicators []streamIndicatorMeta `json:"stream_indicators"`
 	APIIndicators    []apiIndicatorMeta    `json:"api_indicators"`
+	News             newsMeta              `json:"news"`
+}
+
+// newsMeta is the news rule, the one rule that is not a comparison.
+type newsMeta struct {
+	// Condition is the whole condition of a news rule, as it is posted.
+	Condition json.RawMessage `json:"condition"`
+	Summary   string          `json:"summary"`
 }
 
 type operatorMeta struct {
@@ -78,6 +86,10 @@ var meta = sync.OnceValue(func() metaBody {
 		Intervals:        intervalsMeta{Stream: condition.StreamIntervals(), Daily: condition.DailyInterval},
 		StreamIndicators: []streamIndicatorMeta{},
 		APIIndicators:    []apiIndicatorMeta{},
+		News: newsMeta{
+			Condition: json.RawMessage(condition.NewsForm),
+			Summary:   "Fires once for every news item of a symbol that is published after the rule was created. It is the whole condition of a rule and cannot be combined with other conditions.",
+		},
 	}
 	for _, name := range condition.OperatorNames() {
 		body.Operators = append(body.Operators, operatorMeta{Name: name, Crossing: condition.Crossing(name)})

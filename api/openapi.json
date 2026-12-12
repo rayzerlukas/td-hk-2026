@@ -4,7 +4,7 @@
     "title": "Alert engine",
     "version": "1.0.0",
     "summary": "Traders describe market events as JSON rules; the engine watches Twelve Data and creates exactly one alert per firing.",
-    "description": "## Rules\n\nA rule is `{name, symbols, condition}`. The condition is `all` (AND), `any` (OR) or a comparison `left op right`, nested to any depth. Each side of a comparison is one operand: a constant (`value`), the symbol's `price`, an `indicator` or a fundamentals `field`. `GET /meta` lists every operand, operator, interval and indicator this engine accepts, read from the same registries the validator uses.\n\n**When a rule fires.** Every symbol of a rule is watched on its own. A rule fires for a symbol when its condition becomes true, and fires again only after the condition has been false in between (that re-arms it). One firing is exactly one alert, also across a restart of the engine.\n\n**Crossings.** `gt`, `gte`, `lt`, `lte` compare the current values. `crosses_above` is true only at the moment of the crossing: `left <= right` on the previous tick or candle and `left > right` on this one; `crosses_below` is the reverse. A crossing therefore needs a previous tick or candle: on a rule's first evaluation for a symbol there is none, so a crossing cannot fire there. Indicators are computed on closed candles, `price` on the tick.\n\n**A value that does not exist makes its comparison false.** It is not an error and not zero. This covers a `field` path that is absent or not a number for a symbol (`earnings` for an ETF), an indicator on a series that is still too short, and the previous side of a crossing on the first evaluation.\n\n**Stream rules and daily rules.** The kind of a rule follows from its operands; it is never declared.\n\n| Operands in the rule | Kind | `price` means | Evaluated |\n| --- | --- | --- | --- |\n| an indicator on an intraday interval (`1min`, `5min`, `15min`, `30min`, `1h`) | stream | the latest tick | on every tick; cannot be backtested |\n| an indicator on `1day`, or a `field` | daily | the close of the latest closed daily candle | by `backtest`, over closed daily candles; raises no live alerts |\n| only `price` and `value` | stream | the latest tick | on every tick; `backtest` runs it on daily closes |\n\nA rule that mixes an intraday indicator with a `1day` indicator or a `field` is rejected with `400`; the message names both parts. Use one kind per rule.\n\n**`EVAL:` symbols.** A symbol that starts with `EVAL:` exists only for `POST /eval/ticks`: it is never subscribed on the live stream and gets ticks only from that endpoint. Its time is the time of its ticks, not the wall clock, and a candle closes when the first tick of the next interval arrives. Rules on `EVAL:` symbols are created through the normal rules API and are evaluated exactly like rules on live symbols.\n\n## Conventions\n\n**Errors.** Every response that is not a success is `{\"error\": \"<path>: <what to fix>\"}`. For a rejected rule the path is the JSON path of the offending element inside the request body (`condition.all[1].left.indicator.interval`, `symbols[2]`, `name`, `body`), and the message lists what is allowed. For eval ticks it is `ticks[3]` or `ticks[3].price`; for query parameters it is the parameter's name (`since`, `days`). An unknown path is `404 {\"error\": \"no such endpoint: GET /nope\"}`; a known path with the wrong method is `405 {\"error\": \"method POST is not allowed on /healthz\"}`.\n\n**Times.** RFC 3339 in UTC with a `Z` suffix and exactly 3 fractional digits (`2026-12-12T15:00:00.480Z`), or exactly 6 when the time has microseconds. Requests may use any RFC 3339 time. A daily candle has no time of day: `backtest` reports `triggered_at` as a date, `YYYY-MM-DD`.\n\n**Lists** are always JSON arrays, never `null`. **Users** are implicit: any `user_id` is valid and sees only its own rules and alerts. No endpoint needs authentication. Unknown keys in a rule or in a condition node are ignored."
+    "description": "## Rules\n\nA rule is `{name, symbols, condition}`. The condition is `all` (AND), `any` (OR) or a comparison `left op right`, nested to any depth. Each side of a comparison is one operand: a constant (`value`), the symbol's `price`, an `indicator` or a fundamentals `field`. `GET /meta` lists every operand, operator, interval and indicator this engine accepts, read from the same registries the validator uses.\n\n**When a rule fires.** Every symbol of a rule is watched on its own. A rule fires for a symbol when its condition becomes true, and fires again only after the condition has been false in between (that re-arms it). One firing is exactly one alert, also across a restart of the engine.\n\n**Crossings.** `gt`, `gte`, `lt`, `lte` compare the current values. `crosses_above` is true only at the moment of the crossing: `left <= right` on the previous tick or candle and `left > right` on this one; `crosses_below` is the reverse. A crossing therefore needs a previous tick or candle: on a rule's first evaluation for a symbol there is none, so a crossing cannot fire there. Indicators are computed on closed candles, `price` on the tick.\n\n**A value that does not exist makes its comparison false.** It is not an error and not zero. This covers a `field` path that is absent or not a number for a symbol (`earnings` for an ETF), an indicator on a series that is still too short, and the previous side of a crossing on the first evaluation.\n\n**Stream rules and daily rules.** The kind of a rule follows from its operands; it is never declared.\n\n| Operands in the rule | Kind | `price` means | Evaluated |\n| --- | --- | --- | --- |\n| an indicator on an intraday interval (`1min`, `5min`, `15min`, `30min`, `1h`) | stream | the latest tick | on every tick; cannot be backtested |\n| an indicator on `1day`, or a `field` | daily | the close of the latest closed daily candle | by `backtest`, over closed daily candles; raises no live alerts |\n| only `price` and `value` | stream | the latest tick | on every tick; `backtest` runs it on daily closes |\n\n**News rules.** A rule whose whole condition is `{\"news\": {}}` fires once for every news item of each of its symbols (Twelve Data press releases, polled once a minute) that is published after the rule was created. The alert's `triggered_at` is the item's time of publication, its `values` are empty, and the same item never alerts twice, also across a restart. `news` cannot be combined with other conditions and cannot be backtested.\n\nA rule that mixes an intraday indicator with a `1day` indicator or a `field` is rejected with `400`; the message names both parts. Use one kind per rule.\n\n**`EVAL:` symbols.** A symbol that starts with `EVAL:` exists only for `POST /eval/ticks`: it is never subscribed on the live stream and gets ticks only from that endpoint. Its time is the time of its ticks, not the wall clock, and a candle closes when the first tick of the next interval arrives. Rules on `EVAL:` symbols are created through the normal rules API and are evaluated exactly like rules on live symbols.\n\n## Conventions\n\n**Errors.** Every response that is not a success is `{\"error\": \"<path>: <what to fix>\"}`. For a rejected rule the path is the JSON path of the offending element inside the request body (`condition.all[1].left.indicator.interval`, `symbols[2]`, `name`, `body`), and the message lists what is allowed. For eval ticks it is `ticks[3]` or `ticks[3].price`; for query parameters it is the parameter's name (`since`, `days`). An unknown path is `404 {\"error\": \"no such endpoint: GET /nope\"}`; a known path with the wrong method is `405 {\"error\": \"method POST is not allowed on /healthz\"}`.\n\n**Times.** RFC 3339 in UTC with a `Z` suffix and exactly 3 fractional digits (`2026-12-12T15:00:00.480Z`), or exactly 6 when the time has microseconds. Requests may use any RFC 3339 time. A daily candle has no time of day: `backtest` reports `triggered_at` as a date, `YYYY-MM-DD`.\n\n**Lists** are always JSON arrays, never `null`. **Users** are implicit: any `user_id` is valid and sees only its own rules and alerts. No endpoint needs authentication. Unknown keys in a rule or in a condition node are ignored."
   },
   "servers": [
     {"url": "/", "description": "The engine that serves this document"}
@@ -97,6 +97,7 @@
                 "examples": {
                   "unsupportedInterval": {"value": {"error": "condition.left.indicator.interval: unsupported interval \"13min\"; supported: 1min, 5min, 15min, 30min, 1h, 1day"}},
                   "mixedKinds": {"value": {"error": "condition: a rule cannot combine an intraday indicator (rsi 5min) with daily data (sma 1day); use one kind per rule"}},
+                  "newsCombined": {"value": {"error": "condition.all[1]: \"news\" cannot be combined with other conditions; a news rule's condition is exactly {\"news\": {}}"}},
                   "unknownOperator": {"value": {"error": "condition.op: unknown operator \"above\"; supported: crosses_above, crosses_below, gt, gte, lt, lte"}},
                   "unknownOperand": {"value": {"error": "condition.left: unknown operand \"volume\"; supported: field, indicator, price, value"}},
                   "unknownOutput": {"value": {"error": "condition.left.indicator.output: unknown output \"signal\" for macd; supported: macd, macd_signal, macd_hist"}},
@@ -252,13 +253,14 @@
             }
           },
           "400": {
-            "description": "`days` is out of range, the rule uses an intraday indicator, or Twelve Data rejected a parameter the rule passes through to it.",
+            "description": "`days` is out of range, the rule uses an intraday indicator or is a news rule, or Twelve Data rejected a parameter the rule passes through to it.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/Error"},
                 "examples": {
                   "badDays": {"value": {"error": "days: must be a whole number between 1 and 365"}},
                   "intradayIndicator": {"value": {"error": "backtest runs on daily candles; this rule uses an intraday indicator (rsi 5min) and can only be evaluated on the stream"}},
+                  "newsRule": {"value": {"error": "a news rule has no history to backtest; it fires on news published after the rule was created"}},
                   "rejectedByTwelveData": {"value": {"error": "twelve data rejected the request: One or more **period** parameters are set to a smaller value than the minimum allowed boundary(1). Please increase this value."}}
                 }
               }
@@ -445,7 +447,11 @@
                   "api_indicators": [
                     {"name": "adx", "outputs": ["adx"], "default_output": "adx", "summary": "Average directional index"},
                     {"name": "macd", "outputs": ["macd", "macd_signal", "macd_hist"], "default_output": "macd", "summary": "Moving average convergence divergence"}
-                  ]
+                  ],
+                  "news": {
+                    "condition": {"news": {}},
+                    "summary": "Fires once for every news item of a symbol that is published after the rule was created. It is the whole condition of a rule and cannot be combined with other conditions."
+                  }
                 }
               }
             }
@@ -717,11 +723,12 @@
         }
       },
       "Condition": {
-        "description": "One node of the condition tree: `all`, `any` or a comparison. A node has exactly one of these forms; `all` and `any` cannot share an object with each other or with `left`/`op`/`right`. Nodes nest to any depth. Keys other than `all`, `any`, `left`, `op` and `right` are ignored.",
+        "description": "One node of the condition tree: `all`, `any` or a comparison. A node has exactly one of these forms; `all` and `any` cannot share an object with each other or with `left`/`op`/`right`. Nodes nest to any depth. Keys other than `all`, `any`, `left`, `op`, `right` and `news` are ignored.\n\nThe whole condition of a rule can instead be the news condition `{\"news\": {}}`. It cannot be nested inside `all` or `any` or share an object with them or with a comparison; that is a `400`.",
         "oneOf": [
           {"$ref": "#/components/schemas/All"},
           {"$ref": "#/components/schemas/Any"},
-          {"$ref": "#/components/schemas/Comparison"}
+          {"$ref": "#/components/schemas/Comparison"},
+          {"$ref": "#/components/schemas/News"}
         ],
         "examples": [
           {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 1.085}},
@@ -733,6 +740,15 @@
             ]}
           ]}
         ]
+      },
+      "News": {
+        "type": "object",
+        "description": "A news rule: fires once for every news item (a Twelve Data press release) of a symbol that is published after the rule was created. The alert's `triggered_at` is the item's time of publication and its `values` are empty. Valid only as the whole condition of a rule. A news rule cannot be backtested.",
+        "required": ["news"],
+        "properties": {
+          "news": {"type": "object", "description": "Always `{}`; keys inside it are ignored."}
+        },
+        "examples": [{"news": {}}]
       },
       "All": {
         "type": "object",
@@ -967,7 +983,7 @@
       "Meta": {
         "type": "object",
         "description": "The rule language as the engine's registries define it.",
-        "required": ["operands", "operators", "intervals", "stream_indicators", "api_indicators"],
+        "required": ["operands", "operators", "intervals", "stream_indicators", "api_indicators", "news"],
         "properties": {
           "operands": {
             "type": "array",
@@ -1050,6 +1066,15 @@
                 "default_output": {"type": "string", "description": "The line a rule reads when it names no `output`."},
                 "summary": {"type": "string", "description": "What the indicator is, in a few words."}
               }
+            }
+          },
+          "news": {
+            "type": "object",
+            "description": "The news rule, the one rule that is not a comparison.",
+            "required": ["condition", "summary"],
+            "properties": {
+              "condition": {"$ref": "#/components/schemas/News"},
+              "summary": {"type": "string", "description": "When a news rule fires."}
             }
           }
         }

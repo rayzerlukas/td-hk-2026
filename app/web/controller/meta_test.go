@@ -49,6 +49,15 @@ func TestMetaMatchesRegistries(t *testing.T) {
 		t.Errorf("intervals.daily = %q, want %q", body.Intervals.Daily, condition.DailyInterval)
 	}
 
+	// The news condition /meta shows is one the validator takes as a news rule.
+	news, err := condition.Parse(body.News.Condition)
+	if err != nil || news.Kind() != condition.News {
+		t.Errorf("news.condition = %s: parsed as %v, %v; want a news rule", body.News.Condition, news, err)
+	}
+	if body.News.Summary == "" {
+		t.Error("news.summary is empty")
+	}
+
 	var operators []string
 	for _, op := range body.Operators {
 		operators = append(operators, op.Name)
