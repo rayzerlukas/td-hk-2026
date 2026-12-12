@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 )
 
 // Config is everything the engine needs to know about its surroundings.
@@ -16,6 +17,10 @@ type Config struct {
 	DataDir string
 	// TwelveDataAPIKey authenticates REST and WebSocket calls to Twelve Data.
 	TwelveDataAPIKey string
+	// StreamEnabled says whether to connect to the live price stream. A key
+	// allows three connections, so local runs can leave the stream to the
+	// deployed engine.
+	StreamEnabled bool
 	// LogLevel is the minimum level written to the log.
 	LogLevel slog.Level
 }
@@ -23,9 +28,12 @@ type Config struct {
 // Load builds a Config from getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Port:             8080,
-		DataDir:          "./data",
-		TwelveDataAPIKey: getenv("TWELVEDATA_API_KEY"),
+		Port:    8080,
+		DataDir: "./data",
+		// Trimmed: a secret pasted with a trailing newline is not a valid
+		// header value, and the stream would never connect.
+		TwelveDataAPIKey: strings.TrimSpace(getenv("TWELVEDATA_API_KEY")),
+		StreamEnabled:    true,
 		LogLevel:         slog.LevelInfo,
 	}
 	if v := getenv("PORT"); v != "" {
@@ -37,6 +45,13 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if v := getenv("DATA_DIR"); v != "" {
 		cfg.DataDir = v
+	}
+	switch v := getenv("STREAM_ENABLED"); v {
+	case "", "true", "1":
+	case "false", "0":
+		cfg.StreamEnabled = false
+	default:
+		return Config{}, fmt.Errorf("STREAM_ENABLED: %q is not true, false, 1 or 0", v)
 	}
 	if v := getenv("LOG_LEVEL"); v != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(v)); err != nil {

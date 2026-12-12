@@ -19,15 +19,37 @@ func TestLoad(t *testing.T) {
 		{
 			name: "defaults",
 			env:  map[string]string{},
-			want: Config{Port: 8080, DataDir: "./data", LogLevel: slog.LevelInfo},
+			want: Config{Port: 8080, DataDir: "./data", StreamEnabled: true, LogLevel: slog.LevelInfo},
 		},
 		{
 			name: "everything set",
 			env: map[string]string{
 				"PORT": "9000", "DATA_DIR": "/data", "LOG_LEVEL": "debug",
-				"TWELVEDATA_API_KEY": "k",
+				"TWELVEDATA_API_KEY": "k", "STREAM_ENABLED": "false",
 			},
 			want: Config{Port: 9000, DataDir: "/data", LogLevel: slog.LevelDebug, TwelveDataAPIKey: "k"},
+		},
+		{
+			name: "stream switched on with true",
+			env:  map[string]string{"STREAM_ENABLED": "true"},
+			want: Config{Port: 8080, DataDir: "./data", StreamEnabled: true, LogLevel: slog.LevelInfo},
+		},
+		{
+			name: "stream switched on with 1",
+			env:  map[string]string{"STREAM_ENABLED": "1"},
+			want: Config{Port: 8080, DataDir: "./data", StreamEnabled: true, LogLevel: slog.LevelInfo},
+		},
+		{
+			name: "stream switched off with 0",
+			env:  map[string]string{"STREAM_ENABLED": "0"},
+			want: Config{Port: 8080, DataDir: "./data", LogLevel: slog.LevelInfo},
+		},
+		{name: "stream neither on nor off", env: map[string]string{"STREAM_ENABLED": "yes"}, wantErr: true},
+		{name: "stream switch in capitals", env: map[string]string{"STREAM_ENABLED": "TRUE"}, wantErr: true},
+		{
+			name: "key with surrounding white space is trimmed",
+			env:  map[string]string{"TWELVEDATA_API_KEY": " k\n"},
+			want: Config{Port: 8080, DataDir: "./data", LogLevel: slog.LevelInfo, TwelveDataAPIKey: "k", StreamEnabled: true},
 		},
 		{name: "port not a number", env: map[string]string{"PORT": "http"}, wantErr: true},
 		{name: "port out of range", env: map[string]string{"PORT": "70000"}, wantErr: true},

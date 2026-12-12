@@ -3,6 +3,7 @@ module github.com/rayzerlukas/td-hk-2026
 go 1.24
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/gin-gonic/gin v1.11.0
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.39.0

@@ -1,0 +1,44 @@
+name: kill-engine
+
+# Sends kill -9 to the engine process on the Fly machine, to check that it
+# comes back with its rules and without repeating an alert. It is started by
+# hand only; the restart loop in deploy/run.sh brings the engine back.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kill-engine
+  cancel-in-progress: false
+
+jobs:
+  kill:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP: td-hk-2026
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: kill -9 the engine process
+        run: |
+          echo "KILLED_AT=$(date -u +%s)" >> "$GITHUB_ENV"
+          flyctl ssh console --app "$FLY_APP" --command "pkill -9 -x engine"
+      # /healthz answers within a second, so it proves little. The price
+      # stream being connected again, on a connection made after the kill,
+      # shows that a new process is running and feeding ticks.
+      - name: wait until the price stream is connected again
+        run: |
+          for i in $(seq 1 30); do
+            status=$(curl -fsS -m 2 "https://$FLY_APP.fly.dev/status" || true)
+            connected=$(echo "$status" | jq -r '.stream.connected // false' 2>/dev/null || echo false)
+            since=$(echo "$status" | jq -r '.stream.connected_since // empty' 2>/dev/null || true)
+            if [ "$connected" = "true" ] && [ -n "$since" ] && [ "$(date -u -d "$since" +%s)" -ge "$KILLED_AT" ]; then
+              echo "stream connected again $(( $(date -u +%s) - KILLED_AT )) s after the kill" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "stream not connected again within the wait; last status: $status" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

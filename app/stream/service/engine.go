@@ -59,6 +59,13 @@ type Engine struct {
 	symbols map[string]*symbolState // the symbols that have state
 	pending writeSet                // what the current group changed
 	batch   uint64                  // numbers tick batches, for validation
+
+	// onLive is told the live symbols that have bound rules; live is the set
+	// it was given last. liveStale says a live symbol has come or gone since,
+	// so that a commit which only stores alerts does not walk the symbols.
+	onLive    func(symbols []string)
+	live      []string
+	liveStale bool
 }
 
 // message is one unit of work for the loop. A new kind of input to the engine
@@ -144,6 +151,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			return err
 		}
+		// Before the replies, so that the stream has been told about a new
+		// rule's symbols by the time the rule's creator hears it exists.
+		e.publishLive(false)
 		for i, env := range group {
 			env.reply <- replies[i]
 		}

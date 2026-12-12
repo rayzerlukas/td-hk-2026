@@ -44,6 +44,7 @@ func (m deleteRule) apply(e *Engine) reply {
 		s.bindings = slices.Delete(s.bindings, at, at+1)
 		if len(s.bindings) == 0 && !s.persistent {
 			delete(e.symbols, s.name)
+			e.liveStale = true
 		}
 	}
 	en.deleted = true
@@ -68,6 +69,7 @@ func (e *Engine) addRule(r rule.Rule, cond *condition.Condition) *entry {
 		s := e.symbols[name]
 		if s == nil {
 			s = e.addSymbol(name)
+			e.liveStale = e.liveStale || !s.persistent
 		}
 		b := &binding{rule: en, symbol: s}
 		s.bindings = append(s.bindings, b)
@@ -84,7 +86,7 @@ func (e *Engine) addSymbol(name string) *symbolState {
 }
 
 // Load reads rules, fire state and persisted symbol state from the database and
-// builds the in-memory index. Call once, before Run.
+// builds the in-memory index. Call once, before Run and after OnLiveSymbols.
 func (e *Engine) Load(ctx context.Context) error {
 	rules, err := e.rules.All(ctx)
 	if err != nil {
@@ -139,5 +141,6 @@ func (e *Engine) Load(ctx context.Context) error {
 	}
 
 	e.log.InfoContext(ctx, "engine state loaded", "rules", len(e.table), "symbols", len(e.symbols))
+	e.publishLive(true)
 	return nil
 }
