@@ -1,5 +1,7 @@
 app = "td-hk-2026"
 primary_region = "iad"
+# Longer than the server's own shutdown timeout, so a deploy never cuts it short.
+kill_timeout = "15s"
 
 [build]
   dockerfile = "Dockerfile"

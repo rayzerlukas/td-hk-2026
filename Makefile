@@ -30,6 +30,7 @@ $(EVALS_DIR):
 # e.g. make evals URL=http://localhost:8080 ONLY=validation,crud
 evals: $(EVALS_DIR)
 	@test -n "$(URL)" || { echo "usage: make evals URL=https://... [ONLY=daily]"; exit 2; }
+	git -C $(EVALS_DIR) pull --ff-only --quiet
 	cd $(EVALS_DIR)/evals && python3 run_evals.py --url $(URL) $(if $(ONLY),--only $(ONLY),)
 
 # Level 3. Step 1 saves the stream state; then kill -9 the engine, start it

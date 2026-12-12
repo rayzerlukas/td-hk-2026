@@ -20,11 +20,18 @@ func Error(c *gin.Context, status int, message string) {
 func Recovery(log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
-			if r := recover(); r != nil {
-				log.ErrorContext(c.Request.Context(), "panic in handler",
-					"panic", r, "method", c.Request.Method, "path", c.Request.URL.Path)
-				Error(c, http.StatusInternalServerError, "internal error")
+			r := recover()
+			if r == nil {
+				return
 			}
+			log.ErrorContext(c.Request.Context(), "panic in handler",
+				"panic", r, "method", c.Request.Method, "path", c.Request.URL.Path)
+			if c.Writer.Written() {
+				// The response has started; a second status line would corrupt it.
+				c.Abort()
+				return
+			}
+			Error(c, http.StatusInternalServerError, "internal error")
 		}()
 		c.Next()
 	}
