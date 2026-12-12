@@ -21,19 +21,10 @@ func persistent(symbol string) bool {
 	return strings.HasPrefix(symbol, stream.EvalPrefix)
 }
 
-// snapshot is what a rule can read about a symbol at one tick.
+// snapshot is the price of a symbol at one tick.
 type snapshot struct {
 	price float64
 	time  time.Time
-}
-
-// Value implements condition.Snapshot. Only the price exists so far; every
-// other reference has no value, which makes its comparison false.
-func (s *snapshot) Value(ref condition.Ref) (float64, bool) {
-	if ref.Kind == condition.RefPrice {
-		return s.price, true
-	}
-	return 0, false
 }
 
 // symbolState is everything the engine knows about one symbol.
@@ -41,20 +32,30 @@ type symbolState struct {
 	name       string
 	persistent bool
 
-	// cur is the last accepted tick and prev the one before it. A symbol can
-	// have state before its first tick (a rule names it) and after its first
-	// tick has no previous one yet.
+	// cur is the last tick that carried a price and prev the one before it.
+	// A symbol can have state before its first tick (a rule names it) and
+	// after its first tick has no previous one yet.
 	prev, cur        snapshot
 	hasPrev, hasTick bool
+	// minute is the candle time of cur: the latest the symbol has seen. A
+	// tick for an older one is a correction of a closed candle, not a price.
+	minute time.Time
+
+	// event numbers the ticks and corrections the symbol has handled. The
+	// previous snapshot of an event differs from the current one only in
+	// what that event changed: priced is the event on which the price last
+	// moved, and every indicator output carries the event of its last change.
+	event, priced uint64
+
+	// series are the symbol's candles, one per interval in use.
+	series []*series
+	// outputs indexes the indicator outputs that rules on this symbol read
+	// by the key of the operand's Ref.
+	outputs map[string]*output
 
 	// bindings are the stream rules on this symbol, in rule creation order,
 	// which is the order alerts of one tick are written in.
 	bindings []*binding
-
-	// ready holds the candle intervals whose series can serve indicator
-	// values. No series is built yet, so it stays empty and a rule that needs
-	// one waits.
-	ready map[string]struct{}
 
 	// checked and checkedTime belong to batch validation: the time of this
 	// symbol's latest tick in the batch numbered checked.
@@ -65,14 +66,46 @@ type symbolState struct {
 	dirty bool
 }
 
-// serves reports whether every series in needs is ready on this symbol.
-func (s *symbolState) serves(needs []string) bool {
-	for _, interval := range needs {
-		if _, ok := s.ready[interval]; !ok {
-			return false
+// currentView is a symbol as a rule reads it after the event being handled.
+// It is the symbol's state under another type, so that making the view
+// allocates nothing.
+type currentView symbolState
+
+// Value implements condition.Snapshot.
+func (v *currentView) Value(ref condition.Ref) (float64, bool) {
+	switch ref.Kind {
+	case condition.RefPrice:
+		return v.cur.price, true
+	case condition.RefIndicator:
+		if o := v.outputs[ref.Key]; o != nil {
+			return o.cur, o.has
 		}
 	}
-	return true
+	return 0, false
+}
+
+// previousView is a symbol as it was just before the event being handled:
+// what the event changed reads as it was, everything else as it is. A
+// candle closes on few ticks, so on most ticks only the price differs.
+type previousView symbolState
+
+// Value implements condition.Snapshot.
+func (v *previousView) Value(ref condition.Ref) (float64, bool) {
+	switch ref.Kind {
+	case condition.RefPrice:
+		if v.priced == v.event {
+			return v.prev.price, true
+		}
+		return v.cur.price, true
+	case condition.RefIndicator:
+		if o := v.outputs[ref.Key]; o != nil {
+			if o.changed == v.event {
+				return o.prev, o.had
+			}
+			return o.cur, o.has
+		}
+	}
+	return 0, false
 }
 
 // entry is one rule in the engine's rule table.
@@ -81,9 +114,8 @@ type entry struct {
 	// cond is nil for a stored rule that no longer parses. Such a rule is
 	// never evaluated but can still be deleted.
 	cond *condition.Condition
-	// needs are the candle intervals of the rule's indicators. The rule is
-	// evaluated for a symbol only while all of them are ready there.
-	needs []string
+	// uses are the rule's indicator operands, resolved.
+	uses []use
 	// bindings has one element per symbol of a stream rule and is empty for
 	// every other rule.
 	bindings []*binding
@@ -106,26 +138,33 @@ type binding struct {
 	// fires counts the firings; the alert ID is derived from it.
 	fires int64
 
+	// series are the candle series of the symbol that the rule's indicators
+	// are computed on.
+	series []*series
+
 	// dirty: the state changed since the last commit.
 	dirty bool
 }
 
-// seriesNeeded returns the distinct candle intervals of the condition's
-// indicators.
-func seriesNeeded(c *condition.Condition) []string {
-	var needs []string
-	for _, operand := range c.Operands() {
-		ind, ok := operand.(*condition.Indicator)
-		if !ok {
-			continue
-		}
-		seen := false
-		for _, interval := range needs {
-			seen = seen || interval == ind.Interval
-		}
-		if !seen {
-			needs = append(needs, ind.Interval)
+// ready reports whether every series the rule reads on this symbol can
+// serve it. Not ready is not false: a rule whose inputs are still loading is
+// not evaluated at all.
+func (b *binding) ready() bool {
+	for _, sr := range b.series {
+		if !sr.ready {
+			return false
 		}
 	}
-	return needs
+	return true
+}
+
+// corrected reports whether a late price changed a candle the rule reads on
+// the symbol's event numbered event.
+func (b *binding) corrected(event uint64) bool {
+	for _, sr := range b.series {
+		if sr.corrected == event {
+			return true
+		}
+	}
+	return false
 }

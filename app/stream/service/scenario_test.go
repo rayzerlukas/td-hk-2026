@@ -261,42 +261,37 @@ func TestDelete(t *testing.T) {
 	h.wantFired(want...)
 }
 
-// A stream rule with an intraday indicator has an input that is not ready,
-// so it is not evaluated at all: it never fires and no state is written for
-// it, alone or next to a part that is true.
-func TestIndicatorRuleIsNotEvaluated(t *testing.T) {
-	for _, symbol := range []string{"EVAL:A", "EUR/USD"} {
-		t.Run(symbol, func(t *testing.T) {
-			h := newHarness(t)
-			h.rule("u1", "rsi", []string{symbol}, rsiBelow40)
-			h.rule("u1", "rsi-or-price", []string{symbol}, anyOf(rsiBelow40, price("gt", 0)))
-			h.rule("u1", "price", []string{symbol}, price("gt", 0))
-			h.feed(tk(symbol, 1, 0), tk(symbol, 2, 100), tk(symbol, 3, 200))
-			h.wantFired(fired{"price", symbol, 0})
+// A stream rule with an intraday indicator on a live symbol has an input
+// that is not ready until its history has arrived. Until then it is not
+// evaluated at all: it never fires and no state is written for it, alone or
+// next to a part that is true. Nothing delivers the history here.
+func TestLiveIndicatorRuleIsNotEvaluatedBeforeWarmup(t *testing.T) {
+	const symbol = "EUR/USD"
+	h := newHarness(t)
+	h.rule("u1", "rsi", []string{symbol}, rsiBelow40)
+	h.rule("u1", "rsi-or-price", []string{symbol}, anyOf(rsiBelow40, price("gt", 0)))
+	h.rule("u1", "price", []string{symbol}, price("gt", 0))
+	h.feed(tk(symbol, 1, 0), tk(symbol, 2, 100), tk(symbol, 3, 200))
+	h.wantFired(fired{"price", symbol, 0})
 
-			wantState := []string{"rule price on " + symbol + ": active=true seen=true fires=1"}
-			if persistent(symbol) {
-				wantState = append(wantState, "symbol "+symbol+": last 3 at +200ms")
-			}
-			if got := h.state(); !slices.Equal(got, wantState) {
-				t.Errorf("state:\n got %v\nwant %v", got, wantState)
-			}
+	wantState := []string{"rule price on " + symbol + ": active=true seen=true fires=1"}
+	if got := h.state(); !slices.Equal(got, wantState) {
+		t.Errorf("state:\n got %v\nwant %v", got, wantState)
+	}
 
-			// Still so after a restart and more ticks.
-			h = h.restart()
-			h.feed(tk(symbol, 4, 300), tk(symbol, 5, 400))
-			h.wantFired(fired{"price", symbol, 0})
-			if err := h.stop(); err != nil {
-				t.Fatalf("Run returned %v", err)
+	// Still so after a restart and more ticks.
+	h = h.restart()
+	h.feed(tk(symbol, 4, 300), tk(symbol, 5, 400))
+	h.wantFired(fired{"price", symbol, 0})
+	if err := h.stop(); err != nil {
+		t.Fatalf("Run returned %v", err)
+	}
+	for _, id := range []string{"rsi", "rsi-or-price"} {
+		for _, b := range h.engine.table[id].bindings {
+			if b.active || b.seen || b.fires != 0 {
+				t.Errorf("binding of %s: active=%t seen=%t fires=%d, want untouched", id, b.active, b.seen, b.fires)
 			}
-			for _, id := range []string{"rsi", "rsi-or-price"} {
-				for _, b := range h.engine.table[id].bindings {
-					if b.active || b.seen || b.fires != 0 {
-						t.Errorf("binding of %s: active=%t seen=%t fires=%d, want untouched", id, b.active, b.seen, b.fires)
-					}
-				}
-			}
-		})
+		}
 	}
 }
 
@@ -564,13 +559,15 @@ func TestLiveSymbolState(t *testing.T) {
 
 // A rule is evaluated for a symbol only while every candle series its
 // indicators need is ready there, and its first evaluation after that has no
-// previous tick. Nothing builds series yet, so the test marks them ready by
-// hand on an engine whose loop is not running.
+// previous tick.
 func TestRuleWaitsForItsSeries(t *testing.T) {
-	const rsiHourly = `{"left":{"indicator":{"name":"rsi","interval":"1h"}},"op":"lt","right":{"value":40}}`
+	const (
+		symbol    = "EUR/USD"
+		rsiHourly = `{"left":{"indicator":{"name":"rsi","interval":"1h"}},"op":"lt","right":{"value":40}}`
+	)
 	h := openHarness(t, t.TempDir(), newClock(), slog.DiscardHandler)
-	h.rule0("u1", "one", []string{"EVAL:A"}, anyOf(rsiBelow40, price("crosses_above", 100)))
-	h.rule0("u1", "two", []string{"EVAL:A"}, anyOf(rsiBelow40, rsiHourly, price("gt", 100)))
+	h.rule0("u1", "one", []string{symbol}, anyOf(rsiBelow40, price("crosses_above", 100)))
+	h.rule0("u1", "two", []string{symbol}, anyOf(rsiBelow40, rsiHourly, price("gt", 100)))
 	feed := func(ticks ...stream.Tick) {
 		t.Helper()
 		h.settle(func() {
@@ -579,32 +576,40 @@ func TestRuleWaitsForItsSeries(t *testing.T) {
 			}
 		})
 	}
-	wantNeeds := map[string][]string{"one": {"5min"}, "two": {"5min", "1h"}}
-	for id, want := range wantNeeds {
-		if got := h.engine.table[id].needs; !slices.Equal(got, want) {
-			t.Errorf("rule %s needs series %v, want %v", id, got, want)
+	// ready delivers an empty history, which makes the series ready.
+	ready := func(interval string) {
+		t.Helper()
+		h.settle(func() { warm{symbol: symbol, interval: interval, noData: true}.apply(h.engine) })
+	}
+	wantSeries := map[string][]string{"one": {"5min"}, "two": {"5min", "1h"}}
+	for id, want := range wantSeries {
+		var got []string
+		for _, sr := range h.engine.table[id].bindings[0].series {
+			got = append(got, sr.interval.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("rule %s reads series %v, want %v", id, got, want)
 		}
 	}
 
-	feed(tk("EVAL:A", 99, 0), tk("EVAL:A", 101, 100), tk("EVAL:A", 99, 200))
+	feed(tk(symbol, 99, 0), tk(symbol, 101, 100), tk(symbol, 99, 200))
 	h.wantFired()
 
 	// With the 5min series ready, rule one is evaluated; rule two still
 	// waits for the 1h series. The symbol's previous tick (99) is from before
 	// rule one's first evaluation, so this is no crossing for it.
-	h.engine.symbols["EVAL:A"].ready = map[string]struct{}{"5min": {}}
-	feed(tk("EVAL:A", 101, 300))
+	ready("5min")
+	feed(tk(symbol, 101, 300))
 	h.wantFired()
-	feed(tk("EVAL:A", 99, 400), tk("EVAL:A", 101, 500))
-	h.wantFired(fired{"one", "EVAL:A", 500})
+	feed(tk(symbol, 99, 400), tk(symbol, 101, 500))
+	h.wantFired(fired{"one", symbol, 500})
 
-	h.engine.symbols["EVAL:A"].ready["1h"] = struct{}{}
-	feed(tk("EVAL:A", 102, 600))
-	h.wantFired(fired{"one", "EVAL:A", 500}, fired{"two", "EVAL:A", 600})
+	ready("1h")
+	feed(tk(symbol, 102, 600))
+	h.wantFired(fired{"one", symbol, 500}, fired{"two", symbol, 600})
 	wantState := []string{
-		"rule one on EVAL:A: active=false seen=true fires=1",
-		"rule two on EVAL:A: active=true seen=true fires=1",
-		"symbol EVAL:A: last 102 at +600ms",
+		"rule one on EUR/USD: active=false seen=true fires=1",
+		"rule two on EUR/USD: active=true seen=true fires=1",
 	}
 	if got := h.state(); !slices.Equal(got, wantState) {
 		t.Errorf("state:\n got %v\nwant %v", got, wantState)

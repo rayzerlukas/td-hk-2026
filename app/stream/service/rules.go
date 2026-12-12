@@ -21,7 +21,11 @@ func (m createRule) apply(e *Engine) reply {
 		// fail the whole group and stop the engine.
 		return reply{err: fmt.Errorf("rule %s already exists", m.rule.ID)}
 	}
-	e.addRule(m.rule, m.cond)
+	uses, err := compileStream(m.cond)
+	if err != nil {
+		return reply{err: fmt.Errorf("rule %s: %w", m.rule.ID, err)}
+	}
+	e.addRule(m.rule, m.cond, uses)
 	e.pending.rules = append(e.pending.rules, ruleChange{created: &m.rule})
 	return reply{}
 }
@@ -40,6 +44,7 @@ func (m deleteRule) apply(e *Engine) reply {
 	// same group must not find them.
 	for _, b := range en.bindings {
 		s := b.symbol
+		e.detach(b)
 		at := slices.Index(s.bindings, b)
 		s.bindings = slices.Delete(s.bindings, at, at+1)
 		if len(s.bindings) == 0 && !s.persistent {
@@ -53,17 +58,26 @@ func (m deleteRule) apply(e *Engine) reply {
 	return reply{found: true}
 }
 
+// compileStream resolves the indicators of a stream rule. A rule of another
+// kind, and a stored rule that no longer parses (a nil cond), has none.
+func compileStream(cond *condition.Condition) ([]use, error) {
+	if cond == nil || cond.Kind() != condition.Stream {
+		return nil, nil
+	}
+	return compile(cond)
+}
+
 // addRule puts a rule into the rule table and, if it is a stream rule, binds
 // it to each of its symbols with a clean state. A nil cond is a stored rule
 // that no longer parses. Daily rules are stored and deleted through the
 // engine, because it is the only writer, but they are never evaluated here.
-func (e *Engine) addRule(r rule.Rule, cond *condition.Condition) *entry {
-	en := &entry{rule: r, cond: cond}
+// uses is compileStream of cond.
+func (e *Engine) addRule(r rule.Rule, cond *condition.Condition, uses []use) *entry {
+	en := &entry{rule: r, cond: cond, uses: uses}
 	e.table[r.ID] = en
 	if cond == nil || cond.Kind() != condition.Stream {
 		return en
 	}
-	en.needs = seriesNeeded(cond)
 	en.bindings = make([]*binding, 0, len(r.Symbols))
 	for _, name := range r.Symbols {
 		s := e.symbols[name]
@@ -72,16 +86,24 @@ func (e *Engine) addRule(r rule.Rule, cond *condition.Condition) *entry {
 			e.liveStale = e.liveStale || !s.persistent
 		}
 		b := &binding{rule: en, symbol: s}
+		e.attach(b)
 		s.bindings = append(s.bindings, b)
 		en.bindings = append(en.bindings, b)
 	}
 	return en
 }
 
-// addSymbol creates the state of a symbol that has none.
+// addSymbol creates the state of a symbol that has none. A persistent symbol
+// builds candles on every interval from its first tick, whether or not a
+// rule reads them yet: its history cannot be fetched when one does.
 func (e *Engine) addSymbol(name string) *symbolState {
 	s := &symbolState{name: name, persistent: persistent(name)}
 	e.symbols[name] = s
+	if s.persistent {
+		for _, interval := range e.intervals {
+			e.addSeries(s, interval)
+		}
+	}
 	return s
 }
 
@@ -106,7 +128,13 @@ func (e *Engine) Load(ctx context.Context) error {
 				"rule_id", r.ID, "user_id", r.UserID, "error", err)
 			cond = nil
 		}
-		for _, b := range e.addRule(r, cond).bindings {
+		uses, err := compileStream(cond)
+		if err != nil {
+			e.log.ErrorContext(ctx, "stored rule uses an indicator this build cannot compute; it will not be evaluated",
+				"rule_id", r.ID, "user_id", r.UserID, "error", err)
+			cond = nil
+		}
+		for _, b := range e.addRule(r, cond, uses).bindings {
 			bindings[key{r.ID, b.symbol.name}] = b
 		}
 	}
@@ -138,9 +166,38 @@ func (e *Engine) Load(ctx context.Context) error {
 		// the restart has a previous tick and a crossing that spans the
 		// restart is seen.
 		s.cur, s.hasTick = snapshot{price: st.LastPrice, time: st.LastTime}, true
+		// A stored symbol's ticks carry one time, which is their candle
+		// time too.
+		s.minute = st.LastTime
+		if err := e.restore(ctx, s); err != nil {
+			return err
+		}
 	}
 
-	e.log.InfoContext(ctx, "engine state loaded", "rules", len(e.table), "symbols", len(e.symbols))
+	e.log.InfoContext(ctx, "engine state loaded",
+		"rules", len(e.table), "symbols", len(e.symbols), "series", e.seriesTotal.Load())
 	e.publishLive(true)
+	e.publishWarmups()
+	return nil
+}
+
+// restore rebuilds the candle series of a stored symbol as they were when
+// its last tick was committed: the candle being built follows from that
+// tick, the closed candles are in the database, and the indicators are the
+// closed candles replayed.
+func (e *Engine) restore(ctx context.Context, s *symbolState) error {
+	for _, sr := range s.series {
+		sr.builder.Resume(s.cur.time, s.cur.price)
+		candles, err := e.state.Candles(ctx, s.name, sr.interval.Name, sr.capacity)
+		if err != nil {
+			return err
+		}
+		sr.candles = make([]closed, len(candles))
+		for i, c := range candles {
+			start := c.Start.UnixNano()
+			sr.candles[i] = closed{start: start, close: c.Close, minute: start}
+		}
+		sr.replayAll(0)
+	}
 	return nil
 }
