@@ -118,7 +118,7 @@ func run(t *testing.T, p *Poller) (stop func() error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- p.Run(ctx) }()
+	go func() { p.Run(ctx); done <- nil }()
 	stop = func() error {
 		cancel()
 		select {

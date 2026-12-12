@@ -22,8 +22,9 @@ const (
 	// larger set is covered over several rounds.
 	maxPerRound = 60
 	// itemsPerPoll is how many of a symbol's latest items one poll reads:
-	// far more than a symbol publishes between two polls.
-	itemsPerPoll = 20
+	// the most the API gives in one answer (it refuses a larger outputsize),
+	// and more than a symbol publishes between two polls.
+	itemsPerPoll = 10
 )
 
 // Source is the Twelve Data client as the news worker sees it.
@@ -72,18 +73,18 @@ func (p *Poller) SetSymbols(symbols []string) {
 
 // Run polls a round at once, so that news published while the process was
 // down is found right after a restart, and then one every pollEvery after
-// the last has ended, until ctx is cancelled. It returns nil. Call it once.
-func (p *Poller) Run(ctx context.Context) error {
+// the last has ended, until ctx is cancelled. Call it once.
+func (p *Poller) Run(ctx context.Context) {
 	for {
 		p.round(ctx)
 		// Checked before the timer is made: a round that ended because ctx
 		// did must not start a pause nobody waits out.
 		if ctx.Err() != nil {
-			return nil
+			return
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-p.after(pollEvery):
 		}
 	}

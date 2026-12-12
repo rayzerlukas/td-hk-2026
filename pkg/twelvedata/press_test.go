@@ -29,7 +29,7 @@ func TestClientPressReleases(t *testing.T) {
 		{ID: "20261203FL11710", Time: utc(2026, 12, 3, 14, 57), Title: "Newest"},
 	}
 	for call := 1; call <= 2; call++ {
-		got, err := f.client.PressReleases(ctx, Background, "AAPL", 20)
+		got, err := f.client.PressReleases(ctx, Background, "AAPL", 10)
 		if err != nil {
 			t.Fatalf("call %d: %v", call, err)
 		}
@@ -40,7 +40,7 @@ func TestClientPressReleases(t *testing.T) {
 			t.Fatalf("after call %d the API saw %d requests, want %d: news must not be served from the cache", call, got, call)
 		}
 	}
-	if got, want := f.lastRequest(t), "/press_releases?outputsize=20&symbol=AAPL"; got != want {
+	if got, want := f.lastRequest(t), "/press_releases?outputsize=10&symbol=AAPL"; got != want {
 		t.Errorf("request = %s, want %s", got, want)
 	}
 	if s := f.client.Stats(); s.CacheHits != 0 || s.Limiter.Used != 2 {
@@ -56,16 +56,19 @@ func TestClientPressReleasesWithoutData(t *testing.T) {
 	f.api.Set("/press_releases", "EMPTY", tdtest.Answer{Body: `{"press_releases":[]}`})
 	f.api.Set("/press_releases", "DOWN", tdtest.Answer{Status: 500, Body: `{"code":500,"message":"down","status":"error"}`})
 
-	for _, symbol := range []string{"NOPE", "ODD"} {
-		if _, err := f.client.PressReleases(ctx, Background, symbol, 20); !errors.Is(err, ErrNoData) {
-			t.Errorf("%s: error = %v, want ErrNoData", symbol, err)
-		}
+	if _, err := f.client.PressReleases(ctx, Background, "NOPE", 10); !errors.Is(err, ErrNoData) {
+		t.Errorf("NOPE: error = %v, want ErrNoData", err)
 	}
-	if got, err := f.client.PressReleases(ctx, Background, "EMPTY", 20); err != nil || len(got) != 0 {
+	// A query the API refuses is an error to see, not a symbol without news.
+	var refused *APIError
+	if _, err := f.client.PressReleases(ctx, Background, "ODD", 10); !errors.As(err, &refused) || refused.Code != 400 {
+		t.Errorf("ODD: error = %v, want *APIError 400", err)
+	}
+	if got, err := f.client.PressReleases(ctx, Background, "EMPTY", 10); err != nil || len(got) != 0 {
 		t.Errorf("EMPTY: got %v, %v; want no items and no error", got, err)
 	}
 	var apiErr *APIError
-	if _, err := f.client.PressReleases(ctx, Background, "DOWN", 20); !errors.As(err, &apiErr) || apiErr.Code != 500 {
+	if _, err := f.client.PressReleases(ctx, Background, "DOWN", 10); !errors.As(err, &apiErr) || apiErr.Code != 500 {
 		t.Errorf("DOWN: error = %v, want an APIError with code 500", err)
 	}
 }

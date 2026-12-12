@@ -336,14 +336,14 @@ type PressRelease struct {
 }
 
 // PressReleases returns the latest limit press releases of symbol, oldest
-// first. News is asked for to learn what is new, so the answer is never
-// cached: every call costs a credit.
+// first; the API gives at most 10. News is asked for to learn what is new,
+// so the answer is never cached: every call costs a credit. A symbol the API
+// does not know is ErrNoData; one it knows that has no news is an empty list.
 func (c *Client) PressReleases(ctx context.Context, class Class, symbol string, limit int) ([]PressRelease, error) {
 	r := request{
-		endpoint:           "/press_releases",
-		params:             url.Values{"symbol": {symbol}, "outputsize": {strconv.Itoa(limit)}},
-		symbol:             symbol,
-		badRequestIsNoData: true,
+		endpoint: "/press_releases",
+		params:   url.Values{"symbol": {symbol}, "outputsize": {strconv.Itoa(limit)}},
+		symbol:   symbol,
 	}
 	return fetch(ctx, c, class, r, parsePressReleases)
 }

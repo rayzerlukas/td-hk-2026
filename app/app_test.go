@@ -868,7 +868,7 @@ func TestNewsRuleFiresAfterRestart(t *testing.T) {
 		t.Errorf("alerts = %s, want exactly one with %s and empty values", got, want)
 	}
 	for _, r := range rest.Requests() {
-		if r.Path != "/press_releases" || r.Query.Get("symbol") != "AAPL" || r.Query.Get("outputsize") != "20" {
+		if r.Path != "/press_releases" || r.Query.Get("symbol") != "AAPL" || r.Query.Get("outputsize") != "10" {
 			t.Errorf("unexpected request %s", r.URL)
 		}
 	}

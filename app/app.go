@@ -272,9 +272,7 @@ func (a *App) Run(ctx context.Context) error {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				if err := a.news.Run(feedCtx); err != nil {
-					a.log.Error("news polling stopped with an error", "error", err)
-				}
+				a.news.Run(feedCtx)
 			}()
 		}
 		workers.Wait()

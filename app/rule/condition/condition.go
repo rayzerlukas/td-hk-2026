@@ -161,8 +161,10 @@ func (p *parser) node(v any, at *path) (node, error) {
 	group := firstKey(obj, "all", "any")
 	compared := firstKey(obj, "left", "op", "right")
 	_, hasAny := obj["any"]
-	if news, ok := obj[newsKey]; ok {
-		return p.news(news, group+compared != "", at)
+	// Next to a group or a comparison "news" is one more key the node does
+	// not read, as it was before news rules existed.
+	if news, ok := obj[newsKey]; ok && group+compared == "" {
+		return p.news(news, at)
 	}
 	switch {
 	case group == "all" && hasAny:
@@ -186,10 +188,9 @@ func (p *parser) node(v any, at *path) (node, error) {
 }
 
 // news checks the news condition found at at. News is an event of its own
-// with nothing to compare, so it cannot be one part of a larger condition:
-// combined says the object also holds a group or a comparison.
-func (p *parser) news(v any, combined bool, at *path) (node, error) {
-	if at != rootPath || combined {
+// with nothing to compare, so it cannot be one part of a larger condition.
+func (p *parser) news(v any, at *path) (node, error) {
+	if at != rootPath {
 		return nil, errorf(at, `"news" cannot be combined with other conditions; a news rule's condition is exactly %s`, NewsForm)
 	}
 	if _, ok := v.(map[string]any); !ok {

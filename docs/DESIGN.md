@@ -349,7 +349,7 @@ alerts for them at the daily close.
 **News.** The source is `/press_releases`; the API has no `/news` endpoint. The
 engine keeps, per symbol, the news rules bound to it and tells the news worker
 (`app/news/worker`) which symbols have one, the same way it tells the stream
-which symbols are live. The worker asks for the latest 20 items of each symbol
+which symbols are live. The worker asks for the latest 10 items of each symbol
 once a minute, in the background credit class, uncached, for at most 60 symbols a
 round; a larger set is covered in turn over several rounds. Each answer becomes
 one message on the engine's queue. For every news rule on the symbol and every

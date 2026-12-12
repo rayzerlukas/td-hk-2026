@@ -53,10 +53,6 @@ func TestParseNewsErrors(t *testing.T) {
 		{"inside all", `{"all": [{"news": {}}]}`, "condition.all[0]", combined},
 		{"inside any, after a comparison", `{"any": [` + ok + `, {"news": {}}]}`, "condition.any[1]", combined},
 		{"nested two levels down", `{"all": [{"any": [{"news": {}}]}]}`, "condition.all[0].any[0]", combined},
-		{"next to a comparison", `{"news": {}, "left": {"price": {}}, "op": "gt", "right": {"value": 1}}`, "condition", combined},
-		{"next to a single comparison key", `{"news": {}, "op": "gt"}`, "condition", combined},
-		{"next to all", `{"news": {}, "all": [` + ok + `]}`, "condition", combined},
-		{"next to any", `{"news": {}, "any": [` + ok + `]}`, "condition", combined},
 		{"value is null", `{"news": null}`, "condition.news", object},
 		{"value is true", `{"news": true}`, "condition.news", object},
 		{"value is an array", `{"news": []}`, "condition.news", object},
@@ -76,5 +72,25 @@ func TestParseNewsErrors(t *testing.T) {
 				t.Errorf("error = %q, want %q", err.Error(), tt.path+": "+tt.message)
 			}
 		})
+	}
+}
+
+// Next to a group or a comparison "news" is a key the node does not read,
+// exactly as before news rules existed: the rule stays what its comparison
+// makes it.
+func TestNewsKeyNextToAConditionIsIgnored(t *testing.T) {
+	for _, raw := range []string{
+		`{"news": {}, "left": {"price": {}}, "op": "gt", "right": {"value": 1}}`,
+		`{"news": 1, "all": [{"left": {"price": {}}, "op": "gt", "right": {"value": 1}}]}`,
+		`{"any": [{"news": true, "left": {"price": {}}, "op": "gt", "right": {"value": 1}}]}`,
+	} {
+		c, err := Parse(json.RawMessage(raw))
+		if err != nil {
+			t.Errorf("Parse(%s) = %v, want it accepted", raw, err)
+			continue
+		}
+		if c.Kind() != Stream {
+			t.Errorf("Parse(%s) kind = %v, want Stream", raw, c.Kind())
+		}
 	}
 }
