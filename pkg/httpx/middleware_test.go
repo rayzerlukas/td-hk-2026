@@ -58,3 +58,31 @@ func TestBodyLimit(t *testing.T) {
 		})
 	}
 }
+
+// An error reason is text for people and agents; "<" and "&" must arrive as
+// written, not as < and &.
+func TestErrorIsNotHTMLEscaped(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	reached := false
+	r.GET("/",
+		func(c *gin.Context) { Error(c, http.StatusBadRequest, `expected <endpoint>.<path> & "quotes"`) },
+		func(*gin.Context) { reached = true },
+	)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+	if got, want := strings.TrimSpace(w.Body.String()), `{"error":"expected <endpoint>.<path> & \"quotes\""}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	if reached {
+		t.Error("the handler after Error ran; Error must abort the chain")
+	}
+}

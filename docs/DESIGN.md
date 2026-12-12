@@ -103,7 +103,8 @@ and `1h`, aligned to the UTC epoch; daily rules use `1day`. Anything else is a
 allowed>"}`, for example
 `condition.all[1].left.indicator.interval: unsupported interval "13min"; supported: 1min, 5min, ...`.
 Validation rejects only what cannot be evaluated; it does not second-guess a rule
-the API would accept.
+the API would accept. Unknown extra keys in a rule or in a condition node are
+ignored.
 
 ## Tick engine
 
@@ -297,6 +298,7 @@ batches, and bearer-token authentication on `/eval/ticks` only.
 | --- | --- |
 | `POST /users/{user_id}/rules` | create, `201 {"rule_id"}` |
 | `GET /users/{user_id}/rules` | list |
+| `GET /users/{user_id}/rules/{rule_id}` | one rule |
 | `DELETE /users/{user_id}/rules/{rule_id}` | delete |
 | `GET /users/{user_id}/alerts?since=` | alerts with `detected_at >= since`, oldest first |
 | `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` | firings over the last N trading days |

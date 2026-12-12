@@ -55,7 +55,7 @@ Rules for moving through them:
 
 - A milestone is done only when its "done when" holds **on the deployed build**,
   every earlier milestone's evals still pass there, and the README states the
-  levels reached so far. Then it is tagged.
+  levels reached so far. Then its GitHub milestone is closed and it is tagged.
 - Do not start a milestone while an earlier one is not done. If something that
   passed starts failing, fixing it comes before any new work.
 - Before starting a milestone, check the clock. If it cannot be finished and
@@ -158,7 +158,9 @@ the owner first, not made silently.
 
 ### Milestone tags
 
-When a milestone is done, tag `main` with an annotated tag:
+When a milestone is done, the lead closes its GitHub milestone and records the
+verified commit and time in the milestone's description. The cloud session cannot
+create tags, so the owner pushes the annotated tag for that commit:
 `milestone-<n>-<what-works>`, for example `milestone-1-stream-restart`. Tags
 mark known-good states to return to; a failed deploy is rolled back to the last
 tag rather than debugged live. The tag message lists the levels that pass.
