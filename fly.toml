@@ -27,7 +27,8 @@ primary_region = "iad"
     timeout = "2s"
     grace_period = "5s"
 
-# kill -9 ends the machine's main process; Fly must start it again every time.
+# deploy/run.sh restarts a killed engine inside the machine. This covers the
+# case where the machine itself goes down.
 [[restart]]
   policy = "always"
 
