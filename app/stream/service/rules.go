@@ -52,6 +52,7 @@ func (m deleteRule) apply(e *Engine) reply {
 			e.liveStale = true
 		}
 	}
+	e.unbindNews(en)
 	en.deleted = true
 	delete(e.table, m.ruleID)
 	e.pending.rules = append(e.pending.rules, ruleChange{deletedUser: m.userID, deletedID: m.ruleID})
@@ -71,10 +72,14 @@ func compileStream(cond *condition.Condition) ([]use, error) {
 // it to each of its symbols with a clean state. A nil cond is a stored rule
 // that no longer parses. Daily rules are stored and deleted through the
 // engine, because it is the only writer, but they are never evaluated here.
-// uses is compileStream of cond.
+// A news rule is bound to its symbols' news and to no ticks. uses is
+// compileStream of cond.
 func (e *Engine) addRule(r rule.Rule, cond *condition.Condition, uses []use) *entry {
 	en := &entry{rule: r, cond: cond, uses: uses}
 	e.table[r.ID] = en
+	if cond != nil && cond.Kind() == condition.News {
+		e.bindNews(en)
+	}
 	if cond == nil || cond.Kind() != condition.Stream {
 		return en
 	}
@@ -108,7 +113,8 @@ func (e *Engine) addSymbol(name string) *symbolState {
 }
 
 // Load reads rules, fire state and persisted symbol state from the database and
-// builds the in-memory index. Call once, before Run and after OnLiveSymbols.
+// builds the in-memory index. Call once, before Run and after OnLiveSymbols
+// and OnNewsSymbols.
 func (e *Engine) Load(ctx context.Context) error {
 	rules, err := e.rules.All(ctx)
 	if err != nil {
@@ -177,6 +183,7 @@ func (e *Engine) Load(ctx context.Context) error {
 	e.log.InfoContext(ctx, "engine state loaded",
 		"rules", len(e.table), "symbols", len(e.symbols), "series", e.seriesTotal.Load())
 	e.publishLive(true)
+	e.publishNews(true)
 	e.publishWarmups()
 	return nil
 }

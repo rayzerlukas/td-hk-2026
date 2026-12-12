@@ -818,3 +818,58 @@ func TestDamagedCache(t *testing.T) {
 		})
 	}
 }
+
+// A news rule that was stored before a restart is polled as soon as the
+// engine is up again and alerts once for the item published since, through
+// the real client, limiter, poller and engine.
+func TestNewsRuleFiresAfterRestart(t *testing.T) {
+	rest := tdtest.NewREST(nil)
+	t.Cleanup(rest.Close)
+	cfg := config.Config{DataDir: t.TempDir(), TwelveDataAPIKey: "news-key", CreditsPerMinute: 590}
+	start := func() (*App, func()) {
+		t.Helper()
+		a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "", rest.URL(), time.After)
+		if err != nil {
+			t.Fatalf("newWithTwelveData error: %v", err)
+		}
+		return a, runApp(t, a)
+	}
+
+	a, stop := start()
+	status, body := call(a, http.MethodPost, "/users/u1/rules", `{"symbols": ["AAPL"], "condition": {"news": {}}}`)
+	var created struct {
+		RuleID string `json:"rule_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+		t.Fatalf("POST news rule: status = %d, body = %s, want 201", status, body)
+	}
+	status, body = call(a, http.MethodGet, "/users/u1/rules/"+created.RuleID+"/backtest?days=30", "")
+	if status != http.StatusBadRequest || !strings.Contains(body, "a news rule has no history to backtest") {
+		t.Errorf("backtest of a news rule: status = %d, body = %s, want 400 saying it has no history", status, body)
+	}
+	stop()
+
+	// One item from before the rule existed and one from after it.
+	published := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	rest.Set("/press_releases", "AAPL", tdtest.Answer{Body: `{"pagination":{"current_page":1,"per_page":2},"press_releases":[
+		{"id":"fresh","datetime":"` + published.Format(time.RFC3339) + `","title":"Fresh","body":"<html>never stored</html>"},
+		{"id":"old","datetime":"2020-01-02T03:04:05Z","title":"Old","body":"<html>never stored</html>"}]}`})
+	a, _ = start()
+	alerts := func() string {
+		_, body := call(a, http.MethodGet, "/users/u1/alerts", "")
+		return body
+	}
+	eventually(t, "the alert for the fresh item", func() bool {
+		return strings.Contains(alerts(), `"alert_id"`)
+	})
+	got := alerts()
+	want := `"rule_id":"` + created.RuleID + `","symbol":"AAPL","triggered_at":"` + published.Format("2006-01-02T15:04:05") + `.000Z"`
+	if strings.Count(got, `"alert_id"`) != 1 || !strings.Contains(got, want) || !strings.Contains(got, `"values":{}`) {
+		t.Errorf("alerts = %s, want exactly one with %s and empty values", got, want)
+	}
+	for _, r := range rest.Requests() {
+		if r.Path != "/press_releases" || r.Query.Get("symbol") != "AAPL" || r.Query.Get("outputsize") != "10" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	}
+}

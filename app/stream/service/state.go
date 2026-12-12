@@ -119,6 +119,11 @@ type entry struct {
 	// bindings has one element per symbol of a stream rule and is empty for
 	// every other rule.
 	bindings []*binding
+	// newsSeen holds, per symbol of a news rule, the ids of the items of the
+	// last delivery that the rule has alerted on. It only keeps a repeated
+	// delivery out of the write set; the alert ID is what makes an item
+	// alert once.
+	newsSeen map[string]map[string]struct{}
 	// deleted keeps a binding that is still in the write set from being saved
 	// after its rule is gone.
 	deleted bool

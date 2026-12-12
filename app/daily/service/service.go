@@ -72,9 +72,10 @@ const typeETF = "ETF"
 const symbolWorkers = 256
 
 var (
-	// ErrNotBacktestable is returned for a rule with an intraday indicator:
-	// daily candles cannot rebuild an intraday series.
-	ErrNotBacktestable = errors.New("rule has an intraday indicator and cannot be evaluated on daily candles")
+	// ErrNotBacktestable is returned for a rule with an intraday indicator,
+	// because daily candles cannot rebuild an intraday series, and for a news
+	// rule, because candles hold no news.
+	ErrNotBacktestable = errors.New("rule cannot be evaluated on daily candles")
 	// ErrDays is returned when days is outside MinDays..MaxDays.
 	ErrDays = fmt.Errorf("days must be between %d and %d", MinDays, MaxDays)
 )

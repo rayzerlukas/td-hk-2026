@@ -17,6 +17,7 @@ import (
 	alertrepository "github.com/rayzerlukas/td-hk-2026/app/alert/repository"
 	dailycontroller "github.com/rayzerlukas/td-hk-2026/app/daily/controller"
 	dailyservice "github.com/rayzerlukas/td-hk-2026/app/daily/service"
+	newsworker "github.com/rayzerlukas/td-hk-2026/app/news/worker"
 	rulecontroller "github.com/rayzerlukas/td-hk-2026/app/rule/controller"
 	rulerepository "github.com/rayzerlukas/td-hk-2026/app/rule/repository"
 	ruleservice "github.com/rayzerlukas/td-hk-2026/app/rule/service"
@@ -36,8 +37,8 @@ import (
 const maxBodyBytes = 16 << 20
 
 // App is the engine with everything it owns: the databases, the tick engine,
-// the live price feed and the candle warm-up into it, and the HTTP handler
-// built on top of them.
+// the live price feed, the candle warm-up and the news poller into it, and
+// the HTTP handler built on top of them.
 type App struct {
 	addr string
 	log  *slog.Logger
@@ -49,6 +50,8 @@ type App struct {
 	feed *streamworker.Feed
 	// warmup is nil when no Twelve Data key is configured.
 	warmup *streamworker.Warmup
+	// news is nil when no Twelve Data key is configured.
+	news   *newsworker.Poller
 	router *gin.Engine
 }
 
@@ -125,6 +128,17 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 			"reason", "TWELVEDATA_API_KEY is not set")
 	}
 
+	// News comes from the REST API as well. Registered before Load, so that
+	// the symbols of the stored news rules are polled right after a restart.
+	// Its rounds are a real minute apart whatever timer the warm-up waits on.
+	var news *newsworker.Poller
+	if client != nil {
+		news = newsworker.New(client, engine, log, time.After)
+		engine.OnNewsSymbols(news.SetSymbols)
+	} else {
+		log.Info("news polling is off; news rules do not fire", "reason", "TWELVEDATA_API_KEY is not set")
+	}
+
 	var (
 		feed   *streamworker.Feed
 		stream webcontroller.StreamSource
@@ -145,7 +159,7 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 		log.Info("live price stream is off", "reason", streamOff)
 	}
 
-	a := &App{addr: cfg.Addr(), log: log, db: db, cache: cache, engine: engine, feed: feed, warmup: warmup}
+	a := &App{addr: cfg.Addr(), log: log, db: db, cache: cache, engine: engine, feed: feed, warmup: warmup, news: news}
 	if err := engine.Load(context.Background()); err != nil {
 		return nil, errors.Join(fmt.Errorf("load engine state: %w", err), a.Close())
 	}
@@ -207,11 +221,11 @@ func (a *App) Handler() http.Handler {
 	return a.router
 }
 
-// Run starts the engine loop, serves HTTP and feeds live prices and candle
-// history until ctx is cancelled. It then lets the requests in flight finish
-// and stops the engine only after the HTTP server, the feed and the warm-up
-// have stopped, so no request, tick or history is left waiting for an engine
-// that is gone. If the engine loop ends
+// Run starts the engine loop, serves HTTP and feeds live prices, candle
+// history and news until ctx is cancelled. It then lets the requests in
+// flight finish and stops the engine only after the HTTP server, the feed,
+// the warm-up and the news poller have stopped, so no request, tick, history
+// or news is left waiting for an engine that is gone. If the engine loop ends
 // first, because a commit failed, the others are stopped and the engine's
 // error is returned: the process must exit and start again from the database.
 func (a *App) Run(ctx context.Context) error {
@@ -226,9 +240,10 @@ func (a *App) Run(ctx context.Context) error {
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- httpx.Serve(httpCtx, a.log, a.addr, a.router) }()
 
-	// The feed and the warm-up come last and work in the background: the
-	// API answers while the stream is still being dialled and history is
-	// still being fetched, and the engine they feed is already running.
+	// The feed, the warm-up and the news poller come last and work in the
+	// background: the API answers while the stream is still being dialled
+	// and history is still being fetched, and the engine they feed is
+	// already running.
 	feedCtx, stopFeed := context.WithCancel(ctx)
 	defer stopFeed()
 	feedDone := make(chan struct{})
@@ -251,6 +266,13 @@ func (a *App) Run(ctx context.Context) error {
 				if err := a.warmup.Run(feedCtx); err != nil {
 					a.log.Error("candle warm-up stopped with an error", "error", err)
 				}
+			}()
+		}
+		if a.news != nil {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				a.news.Run(feedCtx)
 			}()
 		}
 		workers.Wait()

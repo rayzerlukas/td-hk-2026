@@ -34,6 +34,16 @@ func (t *Tick) CandleTime() time.Time {
 	return t.Minute
 }
 
+// NewsItem is one news item of a symbol, as the engine is told about it.
+type NewsItem struct {
+	// ID is the source's own id of the item. A news rule alerts once per ID,
+	// however often the item is delivered.
+	ID string
+	// Time is when the item was published. It becomes an alert's triggered_at.
+	Time  time.Time
+	Title string
+}
+
 // TickError rejects a batch of ticks because of the tick at Index. A batch is
 // all or nothing, so no tick of that batch was applied.
 type TickError struct {

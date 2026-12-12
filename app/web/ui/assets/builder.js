@@ -39,6 +39,7 @@ const KIND_LINES = {
   stream: ['Stream rule', 'Checked on every tick; indicators are computed on closed candles. Daily candles and fundamentals are switched off in this rule: a rule is either stream or daily, the engine rejects a mix.'],
   daily: ['Daily rule', 'Evaluated on closed daily candles; backtest shows when it would have fired, it raises no live alerts. Stream intervals are switched off in this rule: a rule is either stream or daily, the engine rejects a mix.'],
   price: ['Stream rule', 'Checked on every tick. It can also be backtested on daily closes.'],
+  news: ['News rule', 'Fires once for every news item of a symbol that is published after the rule was created. It is edited as JSON and has no backtest.'],
   mixed: ['Mixed', 'This rule combines a stream interval with daily data. The engine rejects it; use one kind per rule.'],
 };
 
