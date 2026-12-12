@@ -45,6 +45,12 @@ parsed once, at creation, into a tree of three node types: `all`, `any` and a
 comparison `left op right`. The original JSON is what gets stored; the tree is
 rebuilt from it at startup.
 
+One rule is not a comparison: the news rule, whose whole condition is
+`{"news": {}}`. It fires on news items, not on prices, so it cannot be nested in
+`all` or `any` or stand next to a comparison (a `400` that says so), it is never
+evaluated on ticks and it cannot be backtested. It is the third kind of rule,
+next to stream and daily. See "News" below.
+
 The language lives in `app/rule/condition` and is built around two registries:
 
 - **Operands** (`value`, `price`, `indicator`, `field`). Each operand type is one
@@ -340,11 +346,21 @@ window follows the calendar for as long as the process runs.
 Daily rules are evaluated on demand, by backtest. The engine does not raise live
 alerts for them at the daily close.
 
-**News.** A rule can use the `news` operand; such a rule fires once per fresh item
-returned by `/press_releases` for its symbol. Items that already existed when the
-rule was created are the baseline and do not fire. A worker polls within the
-background credit class, and the alert id is derived from the rule and the item,
-which makes "once per item" a property of the primary key.
+**News.** The source is `/press_releases`; the API has no `/news` endpoint. The
+engine keeps, per symbol, the news rules bound to it and tells the news worker
+(`app/news/worker`) which symbols have one, the same way it tells the stream
+which symbols are live. The worker asks for the latest 20 items of each symbol
+once a minute, in the background credit class, uncached, for at most 60 symbols a
+round; a larger set is covered in turn over several rounds. Each answer becomes
+one message on the engine's queue. For every news rule on the symbol and every
+item published after the rule was created ("fresh"), the engine writes one alert
+in the batch's transaction: `triggered_at` is the item's time, `values` is
+empty, and the alert id is derived from the rule, the symbol and the item's id,
+which makes "once per item" a property of the primary key, also after a restart
+and however often an item is delivered. In memory the engine only remembers the
+items of the last delivery, to keep repeats out of the write set. The item's
+body is never read or stored. Without an API key the worker does not run and
+news rules do not fire.
 
 ## HTTP API
 
@@ -406,7 +422,7 @@ app/
   stream/               controller (eval ticks), service (engine), repository (state),
                         worker (WebSocket feed, warm-up)
   daily/                controller (backtest), service
-  news/                 service, repository, worker
+  news/                 worker (press release polling)
   web/                  controller: UI, OpenAPI, meta, health, status
 pkg/
   twelvedata/           REST client, credit limiter, cache, WebSocket client,
