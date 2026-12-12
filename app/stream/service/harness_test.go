@@ -89,8 +89,8 @@ func newHarness(t testing.TB) *harness {
 }
 
 // openHarness opens the database in dir and loads an engine from it, without
-// starting the loop.
-func openHarness(t testing.TB, dir string, c *clock, logTo slog.Handler) *harness {
+// starting the loop. Each setup is applied to the engine before it loads.
+func openHarness(t testing.TB, dir string, c *clock, logTo slog.Handler, setup ...func(*Engine)) *harness {
 	t.Helper()
 	db, err := storage.Open(dir)
 	if err != nil {
@@ -110,6 +110,9 @@ func openHarness(t testing.TB, dir string, c *clock, logTo slog.Handler) *harnes
 		_ = h.stop()
 		_ = db.Close()
 	})
+	for _, apply := range setup {
+		apply(h.engine)
+	}
 	if err := h.engine.Load(context.Background()); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
