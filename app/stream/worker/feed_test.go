@@ -83,11 +83,25 @@ func messages(srv *tdtest.Server, conn int) []string {
 }
 
 // fakeEngine records the batches it is given and answers each with the next
-// error in errs, nil once they are used up.
+// error in errs, nil once they are used up. It counts the Rewarm calls.
 type fakeEngine struct {
 	mu      sync.Mutex
 	batches [][]stream.Tick
 	errs    []error
+	rewarms int
+}
+
+func (e *fakeEngine) Rewarm(context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.rewarms++
+	return nil
+}
+
+func (e *fakeEngine) rewarmed() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rewarms
 }
 
 func (e *fakeEngine) Submit(_ context.Context, ticks []stream.Tick) (int, error) {
@@ -145,10 +159,11 @@ func TestFeedSubmitsEachEventAsOneTick(t *testing.T) {
 		unix   int64
 	}{
 		{"BTC/USD", 42000.5, 1700000000},
-		{"BTC/USD", 41999, 1699999999}, // late: the engine rejects it
+		{"BTC/USD", 41999, 1699999999}, // the engine rejects it
 		{"EUR/USD", 1.0852, 1700000001},
 		{"BTC/USD", 42001.25, 1700000002},
 	}
+	began := time.Now().UTC().Round(0)
 	for _, ev := range events {
 		if err := srv.PushPrice(ev.symbol, ev.price, ev.unix); err != nil {
 			t.Fatalf("push price: %v", err)
@@ -162,21 +177,35 @@ func TestFeedSubmitsEachEventAsOneTick(t *testing.T) {
 	if len(got) != len(events) {
 		t.Fatalf("%d Submit calls, want %d", len(got), len(events))
 	}
+	// The event's timestamp is the tick's candle minute; the tick's time is
+	// when the event arrived, which is now and never goes back.
+	last := began
 	for i, ev := range events {
-		want := []stream.Tick{{Symbol: ev.symbol, Price: ev.price, Time: time.Unix(ev.unix, 0).UTC()}}
-		if !slices.Equal(got[i], want) {
-			t.Errorf("Submit call %d got %v, want the one tick %v", i, got[i], want)
+		if len(got[i]) != 1 {
+			t.Fatalf("Submit call %d got %v, want one tick", i, got[i])
 		}
-		if got[i][0].Time.Location() != time.UTC {
-			t.Errorf("Submit call %d: tick time %v is not in UTC", i, got[i][0].Time)
+		tick := got[i][0]
+		want := stream.Tick{Symbol: ev.symbol, Price: ev.price, Time: tick.Time, Minute: time.Unix(ev.unix, 0).UTC()}
+		if tick != want {
+			t.Errorf("Submit call %d got %v, want %v", i, tick, want)
 		}
+		if tick.Time.Location() != time.UTC || tick.Minute.Location() != time.UTC {
+			t.Errorf("Submit call %d: tick times %v and %v are not both in UTC", i, tick.Time, tick.Minute)
+		}
+		if tick.Time.Before(last) || tick.Time.After(time.Now()) {
+			t.Errorf("Submit call %d: tick time %v, want its arrival, between %v and now", i, tick.Time, last)
+		}
+		last = tick.Time
+	}
+	if n := engine.rewarmed(); n != 1 {
+		t.Errorf("Rewarm was called %d times, want once for the one connection", n)
 	}
 
-	// The late tick is dropped quietly, the unexpected error is not; neither
-	// stops the feed.
+	// The rejected tick is dropped quietly, the unexpected error is not;
+	// neither stops the feed.
 	out := logs.String()
 	if !strings.Contains(out, `level=DEBUG msg="live tick dropped" symbol=BTC/USD`) {
-		t.Errorf("the late tick is not logged at debug level:\n%s", out)
+		t.Errorf("the rejected tick is not logged at debug level:\n%s", out)
 	}
 	if !strings.Contains(out, `level=ERROR msg="live tick not submitted" symbol=EUR/USD error="engine is on fire"`) {
 		t.Errorf("the failed tick is not logged at error level:\n%s", out)
@@ -330,29 +359,33 @@ func TestFeedFromRuleToAlert(t *testing.T) {
 	// A second rule on the same symbol changes nothing for the stream.
 	s.createRule("u2", "r2", []string{"BTC/USD"}, `{"left":{"price":{}},"op":"lt","right":{"value":0}}`)
 
-	fired := time.Unix(1700000000, 0).UTC()
-	if err := s.push(srv, "BTC/USD", 42000.5, fired.Unix()); err != nil {
+	// The event is stamped with a minute of 2023. The alert is triggered
+	// when the event arrived.
+	minute := time.Unix(1700000000, 0).UTC()
+	before := time.Now().Truncate(time.Millisecond)
+	if err := s.push(srv, "BTC/USD", 42000.5, minute.Unix()); err != nil {
 		t.Fatalf("first tick: %v", err)
 	}
-	if got := s.triggered("u1", "r1", "BTC/USD"); !slices.Equal(got, []time.Time{fired}) {
-		t.Fatalf("alerts triggered at %v, want exactly one at the event's timestamp %v", got, fired)
+	got := s.triggered("u1", "r1", "BTC/USD")
+	if len(got) != 1 || got[0].Before(before) || got[0].After(time.Now()) {
+		t.Fatalf("alerts triggered at %v, want exactly one at the event's arrival, between %v and now", got, before)
 	}
 
-	// The condition stays true: no further alert, whatever arrives. A tick
-	// in the same second is in order; an older one is rejected alone, and
-	// the tick after it is evaluated as usual.
-	if err := s.push(srv, "BTC/USD", 42001, fired.Unix()); err != nil {
-		t.Errorf("tick in the same second: %v", err)
+	// The condition stays true: no further alert, whatever arrives. An
+	// event for the same minute is another price; one for an older minute
+	// is a correction of a closed candle, which is no price at all and no
+	// error either; the tick after it is evaluated as usual.
+	if err := s.push(srv, "BTC/USD", 42001, minute.Unix()); err != nil {
+		t.Errorf("tick of the same minute: %v", err)
 	}
-	var late *stream.TickError
-	if err := s.push(srv, "BTC/USD", 41000, fired.Unix()-5); !errors.As(err, &late) {
-		t.Errorf("late tick: Submit returned %v, want a *stream.TickError", err)
+	if err := s.push(srv, "BTC/USD", -1, minute.Unix()-60); err != nil {
+		t.Errorf("event for an older minute: %v", err)
 	}
-	if err := s.push(srv, "BTC/USD", 42002, fired.Unix()+1); err != nil {
-		t.Errorf("tick after the late one: %v", err)
+	if err := s.push(srv, "BTC/USD", 42002, minute.Unix()+60); err != nil {
+		t.Errorf("tick after the correction: %v", err)
 	}
 	// A symbol nobody has a rule on is not the engine's business.
-	if err := s.push(srv, "ETH/USD", 2000, fired.Unix()); err != nil {
+	if err := s.push(srv, "ETH/USD", 2000, minute.Unix()); err != nil {
 		t.Errorf("tick for a symbol without rules: %v", err)
 	}
 	if got := s.triggered("u1", "r1", "BTC/USD"); len(got) != 1 {
@@ -386,13 +419,15 @@ func TestFeedAfterRestart(t *testing.T) {
 	first := startStack(t, dir, srv)
 	first.createRule("u1", "r1", []string{"BTC/USD"}, priceAboveZero)
 	eventually(t, "the rule's symbol is subscribed", func() bool { return len(messages(srv, 1)) == 1 })
-	fired := time.Unix(1700000000, 0).UTC()
-	if err := first.push(srv, "BTC/USD", 42000.5, fired.Unix()); err != nil {
+	minute := time.Unix(1700000000, 0).UTC()
+	if err := first.push(srv, "BTC/USD", 42000.5, minute.Unix()); err != nil {
 		t.Fatalf("first tick: %v", err)
 	}
-	if got := first.triggered("u1", "r1", "BTC/USD"); !slices.Equal(got, []time.Time{fired}) {
-		t.Fatalf("alerts before the restart triggered at %v, want one at %v", got, fired)
+	before := first.triggered("u1", "r1", "BTC/USD")
+	if len(before) != 1 {
+		t.Fatalf("alerts before the restart triggered at %v, want one", before)
 	}
+	fired := before[0]
 	first.stop()
 
 	// Nothing is called on the new engine: what it subscribes comes from
@@ -411,7 +446,7 @@ func TestFeedAfterRestart(t *testing.T) {
 
 	// The condition is still true, so the next ticks raise nothing.
 	for i := range 3 {
-		if err := second.push(srv, "BTC/USD", 42100+float64(i), fired.Unix()+10+int64(i)); err != nil {
+		if err := second.push(srv, "BTC/USD", 42100+float64(i), minute.Unix()+60*int64(i)); err != nil {
 			t.Fatalf("tick %d after the restart: %v", i, err)
 		}
 	}
@@ -421,15 +456,14 @@ func TestFeedAfterRestart(t *testing.T) {
 
 	// The rule is alive, not just silent: false re-arms it and true fires
 	// it once more.
-	if err := second.push(srv, "BTC/USD", -1, fired.Unix()+20); err != nil {
+	if err := second.push(srv, "BTC/USD", -1, minute.Unix()+180); err != nil {
 		t.Fatalf("tick that clears the rule: %v", err)
 	}
-	again := fired.Add(21 * time.Second)
-	if err := second.push(srv, "BTC/USD", 42200, again.Unix()); err != nil {
+	if err := second.push(srv, "BTC/USD", 42200, minute.Unix()+181); err != nil {
 		t.Fatalf("tick that fires the rule again: %v", err)
 	}
-	if got := second.triggered("u1", "r1", "BTC/USD"); !slices.Equal(got, []time.Time{fired, again}) {
-		t.Fatalf("alerts triggered at %v, want %v", got, []time.Time{fired, again})
+	if got := second.triggered("u1", "r1", "BTC/USD"); len(got) != 2 || !got[0].Equal(fired) || !got[1].After(fired) {
+		t.Fatalf("alerts triggered at %v, want the one from before the restart (%v) and a later one", got, fired)
 	}
 	if got := messages(srv, 2); !slices.Equal(got, []string{subscribeBTC}) {
 		t.Errorf("client messages after the restart = %q, want only the one subscribe", got)
