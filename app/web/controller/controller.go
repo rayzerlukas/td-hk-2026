@@ -89,8 +89,13 @@ type creditStatus struct {
 	// PausedUntil is set while a 429 keeps the engine from spending credits.
 	PausedUntil *string `json:"paused_until"`
 	Requests    int64   `json:"requests"`
-	CacheHits   int64   `json:"cache_hits"`
-	RateLimited int64   `json:"rate_limited"`
+	// BatchedSymbols counts the symbols that shared a request with others;
+	// Batches is the number of requests they went out in, and the difference
+	// is the credits that sharing saved.
+	Batches        int64 `json:"batches"`
+	BatchedSymbols int64 `json:"batched_symbols"`
+	CacheHits      int64 `json:"cache_hits"`
+	RateLimited    int64 `json:"rate_limited"`
 }
 
 // seriesStatus is the "series" object of GET /status: the candle series the
@@ -136,6 +141,8 @@ func (ctl *Controller) creditStatus() *creditStatus {
 		Waiting:        waiting,
 		PausedUntil:    timeOrNull(st.Limiter.PausedUntil),
 		Requests:       st.Requests,
+		Batches:        st.Batches,
+		BatchedSymbols: st.BatchedSymbols,
 		CacheHits:      st.CacheHits,
 		RateLimited:    st.RateLimited,
 	}

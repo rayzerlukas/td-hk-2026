@@ -489,6 +489,8 @@
                         "waiting": {"background": 0, "interactive": 0, "warmup": 0},
                         "paused_until": null,
                         "requests": 7,
+                        "batches": 1,
+                        "batched_symbols": 40,
                         "cache_hits": 1,
                         "rate_limited": 0
                       },
@@ -1082,7 +1084,7 @@
               {"type": "null"},
               {
                 "type": "object",
-                "required": ["per_minute", "used_this_minute", "waiting", "paused_until", "requests", "cache_hits", "rate_limited"],
+                "required": ["per_minute", "used_this_minute", "waiting", "paused_until", "requests", "batches", "batched_symbols", "cache_hits", "rate_limited"],
                 "properties": {
                   "per_minute": {"type": "integer", "description": "Credits the engine may spend per UTC clock minute."},
                   "used_this_minute": {"type": "integer"},
@@ -1093,6 +1095,8 @@
                   },
                   "paused_until": {"oneOf": [{"$ref": "#/components/schemas/Timestamp"}, {"type": "null"}], "description": "Set while a `429` from Twelve Data keeps the engine from spending credits."},
                   "requests": {"type": "integer", "description": "REST requests sent since the engine started; each cost a credit."},
+                  "batches": {"type": "integer", "description": "Requests that named more than one symbol. Twelve Data charges such a request one credit."},
+                  "batched_symbols": {"type": "integer", "description": "Symbols those requests named; `batched_symbols - batches` is the number of credits batching saved."},
                   "cache_hits": {"type": "integer", "description": "Calls answered from the cache since the engine started."},
                   "rate_limited": {"type": "integer", "description": "`429` answers received since the engine started."}
                 }

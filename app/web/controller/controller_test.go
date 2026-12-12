@@ -70,7 +70,7 @@ func TestStatus(t *testing.T) {
 				`"connected":false,"connected_since":null,"reconnects":0,"last_event":null,"wanted":0,` +
 				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"","last_notice":"","last_notice_at":null},` +
 				`"credits":{"per_minute":590,"used_this_minute":0,"waiting":{"background":0,"interactive":0,"warmup":0},` +
-				`"paused_until":null,"requests":0,"cache_hits":0,"rate_limited":0},` +
+				`"paused_until":null,"requests":0,"batches":0,"batched_symbols":0,"cache_hits":0,"rate_limited":0},` +
 				`"series":{"total":5,"ready":5,"warming":0}}`,
 		},
 		{
@@ -79,7 +79,7 @@ func TestStatus(t *testing.T) {
 			want: `{"stream":{"enabled":true,"disabled_reason":"",` +
 				`"connected":false,"connected_since":null,"reconnects":0,"last_event":null,"wanted":2,` +
 				`"subscribed":[],"refused":[],"client_messages":0,"last_error":"dial: connection refused","last_notice":"","last_notice_at":null},` +
-				`"credits":{"per_minute":0,"used_this_minute":0,"waiting":{},"paused_until":null,"requests":0,"cache_hits":0,"rate_limited":0},` +
+				`"credits":{"per_minute":0,"used_this_minute":0,"waiting":{},"paused_until":null,"requests":0,"batches":0,"batched_symbols":0,"cache_hits":0,"rate_limited":0},` +
 				`"series":{"total":3,"ready":0,"warming":3}}`,
 		},
 		{
@@ -98,10 +98,12 @@ func TestStatus(t *testing.T) {
 				LastNotice:     `unknown event: {"event":"x"}`,
 				LastNoticeAt:   time.Date(2026, 12, 12, 11, 0, 1, 500_000_000, time.UTC),
 			}, "", fakeCredits{
-				Requests:    1234,
-				CacheHits:   5678,
-				Merged:      9,
-				RateLimited: 2,
+				Requests:       1234,
+				Batches:        7,
+				BatchedSymbols: 310,
+				CacheHits:      5678,
+				Merged:         9,
+				RateLimited:    2,
 				Limiter: twelvedata.LimiterStats{
 					PerMinute:   590,
 					Used:        590,
@@ -115,7 +117,7 @@ func TestStatus(t *testing.T) {
 				`"last_error":"connection lost after 12m0s and 73 client messages: read: EOF",` +
 				`"last_notice":"unknown event: {\"event\":\"x\"}","last_notice_at":"2026-12-12T11:00:01.500Z"},` +
 				`"credits":{"per_minute":590,"used_this_minute":590,"waiting":{"background":40,"interactive":12,"warmup":3},` +
-				`"paused_until":"2026-12-12T11:06:01.000Z","requests":1234,"cache_hits":5678,"rate_limited":2},` +
+				`"paused_until":"2026-12-12T11:06:01.000Z","requests":1234,"batches":7,"batched_symbols":310,"cache_hits":5678,"rate_limited":2},` +
 				`"series":{"total":12,"ready":9,"warming":3}}`,
 		},
 	}
