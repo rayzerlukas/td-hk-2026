@@ -760,6 +760,75 @@ func TestClientBatchWaitsOutA429(t *testing.T) {
 	}
 }
 
+// A 429 in one symbol's entry is the same refusal as a 429 for the request:
+// nothing is granted before the next minute, and only then is the symbol
+// asked for on its own.
+func TestClientBatchEntry429WaitsForTheNextMinute(t *testing.T) {
+	ctx := context.Background()
+	f := newClientFixture(t, 10, nil)
+	symbols := numbered("S", 3)
+	for i, symbol := range symbols {
+		f.api.Set("/time_series", symbol, tdtest.Answer{Body: seriesBody(symbol, i+1)})
+	}
+	f.api.Set("/time_series", symbols[1], tdtest.Answer{Status: http.StatusTooManyRequests, Body: tdtest.Exhausted429})
+
+	release := f.holdCredits()
+	answers := f.ask(ctx, Interactive, 60, symbols...)
+	f.gathered(t, 3, 1)
+	release()
+	eventually(t, "the refused symbol waits for a credit", func() bool {
+		return f.requests() == 1 && totalWaiting(f.limiter) == 1
+	})
+	resume := minuteOf(f.clock.Now()).Add(time.Minute + time.Second)
+	if s := f.limiter.Stats(); !s.PausedUntil.Equal(resume) {
+		t.Fatalf("PausedUntil = %v, want %v", s.PausedUntil, resume)
+	}
+	f.setClock(resume.Add(-time.Millisecond))
+	settle()
+	if n := f.requests(); n != 1 {
+		t.Fatalf("%d requests before the next minute, want 1", n)
+	}
+	f.api.Set("/time_series", symbols[1], tdtest.Answer{Body: seriesBody(symbols[1], 2)})
+	f.setClock(resume)
+
+	got := collect(t, answers, len(symbols))
+	for i, symbol := range symbols {
+		if a := got[symbol]; a.err != nil || !sameBars(a.bars, oneBar(i+1)) {
+			t.Errorf("%s: bars %v, err %v", symbol, a.bars, a.err)
+		}
+	}
+	if s := f.client.Stats(); s.RateLimited != 1 || s.Requests != 2 {
+		t.Errorf("stats = %+v, want one 429 and two requests", s)
+	}
+}
+
+// An answer in the shape of a single symbol says nothing about which of the
+// batch's symbols it is for, so each is asked for on its own.
+func TestClientBatchAnsweredAsOneSymbol(t *testing.T) {
+	ctx := context.Background()
+	f := newClientFixture(t, 10, nil)
+	symbols := []string{"META", "meta"}
+	for i, symbol := range symbols {
+		f.api.Set("/time_series", symbol, tdtest.Answer{Body: seriesBody(symbol, i+1)})
+	}
+	f.api.Queue(tdtest.Answer{Body: seriesBody("META", 9)})
+
+	release := f.holdCredits()
+	answers := f.ask(ctx, Interactive, 60, symbols...)
+	f.gathered(t, 2, 1)
+	release()
+
+	got := collect(t, answers, len(symbols))
+	for i, symbol := range symbols {
+		if a := got[symbol]; a.err != nil || !sameBars(a.bars, oneBar(i+1)) {
+			t.Errorf("%s: bars %v, err %v", symbol, a.bars, a.err)
+		}
+	}
+	if n := f.requests(); n != 3 {
+		t.Errorf("%d requests, want the batch and one for each symbol", n)
+	}
+}
+
 func TestClientBatchCancellation(t *testing.T) {
 	symbols := numbered("S", 5)
 	// start asks for every symbol with a context of its own.

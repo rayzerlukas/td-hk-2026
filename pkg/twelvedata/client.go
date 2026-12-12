@@ -618,6 +618,14 @@ func (c *Client) split(b *batch, calls []*call, body []byte) {
 		c.fail(b, calls, fmt.Errorf("unreadable answer: %w", err))
 		return
 	}
+	if status, ok := entries["status"]; ok && len(status) > 0 && status[0] == '"' {
+		// The answer of a single symbol, not an object keyed by symbol: the
+		// API took the symbols for one (two spellings of the same). Its
+		// "meta" object must not be read as the entry of a symbol META.
+		c.log.Warn("twelvedata answered a batch as one symbol; asking for each symbol on its own", "request", b.label(calls))
+		c.sendAlone(b, calls)
+		return
+	}
 	folded := make(map[string]json.RawMessage, len(entries))
 	for symbol, entry := range entries {
 		folded[strings.ToLower(symbol)] = entry
@@ -636,8 +644,10 @@ func (c *Client) split(b *batch, calls []*call, body []byte) {
 		}
 		code, message := answerCode(http.StatusOK, entry)
 		if code == http.StatusTooManyRequests {
-			// Asked for alone, the symbol waits for the next minute like
-			// any request that is answered 429.
+			// The minute's credits are used up: nothing is granted before
+			// the next one, and the symbol is asked for alone then.
+			c.rateLimited.Add(1)
+			c.limiter.Exhausted()
 			missing = append(missing, cl)
 			continue
 		}
