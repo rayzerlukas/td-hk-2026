@@ -1,0 +1,648 @@
+{
+ "ad": {
+  "outputs": [
+   "ad"
+  ],
+  "summary": "Accumulation/distribution"
+ },
+ "add": {
+  "outputs": [
+   "add"
+  ],
+  "summary": "Addition"
+ },
+ "adosc": {
+  "outputs": [
+   "adosc"
+  ],
+  "summary": "Accumulation/distribution oscillator"
+ },
+ "adx": {
+  "outputs": [
+   "adx"
+  ],
+  "summary": "Average directional index"
+ },
+ "adxr": {
+  "outputs": [
+   "adxr"
+  ],
+  "summary": "Average directional movement index rating"
+ },
+ "apo": {
+  "outputs": [
+   "apo"
+  ],
+  "summary": "Absolute price oscillator"
+ },
+ "aroon": {
+  "outputs": [
+   "aroon_down",
+   "aroon_up"
+  ],
+  "summary": "Aroon indicator"
+ },
+ "aroonosc": {
+  "outputs": [
+   "aroonosc"
+  ],
+  "summary": "Aroon oscillator"
+ },
+ "atr": {
+  "outputs": [
+   "atr"
+  ],
+  "summary": "Average true range"
+ },
+ "avg": {
+  "outputs": [
+   "avg"
+  ],
+  "summary": "Average"
+ },
+ "avgprice": {
+  "outputs": [
+   "avgprice"
+  ],
+  "summary": "Average price"
+ },
+ "bbands": {
+  "outputs": [
+   "upper_band",
+   "middle_band",
+   "lower_band"
+  ],
+  "summary": "Bollinger bands"
+ },
+ "beta": {
+  "outputs": [
+   "beta"
+  ],
+  "summary": "Beta indicator"
+ },
+ "bop": {
+  "outputs": [
+   "bop"
+  ],
+  "summary": "Balance of power"
+ },
+ "cci": {
+  "outputs": [
+   "cci"
+  ],
+  "summary": "Commodity channel index"
+ },
+ "ceil": {
+  "outputs": [
+   "ceil"
+  ],
+  "summary": "Ceiling"
+ },
+ "cmo": {
+  "outputs": [
+   "cmo"
+  ],
+  "summary": "Chande momentum oscillator"
+ },
+ "coppock": {
+  "outputs": [
+   "coppock"
+  ],
+  "summary": "Coppock curve"
+ },
+ "correl": {
+  "outputs": [
+   "correl"
+  ],
+  "summary": "Correlation"
+ },
+ "crsi": {
+  "outputs": [
+   "crsi"
+  ],
+  "summary": "Connors relative strength index"
+ },
+ "dema": {
+  "outputs": [
+   "dema"
+  ],
+  "summary": "Double exponential moving average"
+ },
+ "div": {
+  "outputs": [
+   "div"
+  ],
+  "summary": "Division"
+ },
+ "dpo": {
+  "outputs": [
+   "dpo"
+  ],
+  "summary": "Detrended price oscillator"
+ },
+ "dx": {
+  "outputs": [
+   "dx"
+  ],
+  "summary": "Directional movement index"
+ },
+ "ema": {
+  "outputs": [
+   "ema"
+  ],
+  "summary": "Exponential moving average"
+ },
+ "exp": {
+  "outputs": [
+   "exp"
+  ],
+  "summary": "Exponential"
+ },
+ "floor": {
+  "outputs": [
+   "floor"
+  ],
+  "summary": "Floor"
+ },
+ "heikinashicandles": {
+  "outputs": [
+   "heikinhighs",
+   "heikinopens",
+   "heikincloses",
+   "heikinlows"
+  ],
+  "summary": "Heikinashi candles"
+ },
+ "hlc3": {
+  "outputs": [
+   "hlc3"
+  ],
+  "summary": "High, low, close average"
+ },
+ "ht_dcperiod": {
+  "outputs": [
+   "ht_dcperiod"
+  ],
+  "summary": "Hilbert transform dominant cycle period"
+ },
+ "ht_dcphase": {
+  "outputs": [
+   "ht_dcphase"
+  ],
+  "summary": "Hilbert transform dominant cycle phase"
+ },
+ "ht_phasor": {
+  "outputs": [
+   "in_phase",
+   "quadrature"
+  ],
+  "summary": "Hilbert transform phasor components"
+ },
+ "ht_sine": {
+  "outputs": [
+   "ht_sine",
+   "ht_leadsine"
+  ],
+  "summary": "Hilbert transform sine wave"
+ },
+ "ht_trendline": {
+  "outputs": [
+   "ht_trendline"
+  ],
+  "summary": "Hilbert transform instantaneous trendline"
+ },
+ "ht_trendmode": {
+  "outputs": [
+   "ht_trendmode"
+  ],
+  "summary": "Hilbert transform trend vs cycle mode"
+ },
+ "ichimoku": {
+  "outputs": [
+   "tenkan_sen",
+   "kijun_sen",
+   "senkou_span_a",
+   "senkou_span_b",
+   "chikou_span"
+  ],
+  "summary": "Ichimoku cloud"
+ },
+ "kama": {
+  "outputs": [
+   "kama"
+  ],
+  "summary": "Kaufman adaptive moving average"
+ },
+ "keltner": {
+  "outputs": [
+   "upper_line",
+   "middle_line",
+   "lower_line"
+  ],
+  "summary": "Keltner channel"
+ },
+ "kst": {
+  "outputs": [
+   "kst",
+   "kst_signal"
+  ],
+  "summary": "Know sure thing"
+ },
+ "linearreg": {
+  "outputs": [
+   "linearreg"
+  ],
+  "summary": "Linear regression"
+ },
+ "linearregangle": {
+  "outputs": [
+   "linearregangle"
+  ],
+  "summary": "Linear regression angle"
+ },
+ "linearregintercept": {
+  "outputs": [
+   "linearregintercept"
+  ],
+  "summary": "Linear regression intercept"
+ },
+ "linearregslope": {
+  "outputs": [
+   "linearregslope"
+  ],
+  "summary": "Linear regression slope"
+ },
+ "ln": {
+  "outputs": [
+   "ln"
+  ],
+  "summary": "Natural logarithm"
+ },
+ "log10": {
+  "outputs": [
+   "log10"
+  ],
+  "summary": "Base-10 logarithm"
+ },
+ "ma": {
+  "outputs": [
+   "ma"
+  ],
+  "summary": "Moving average"
+ },
+ "macd": {
+  "outputs": [
+   "macd",
+   "macd_signal",
+   "macd_hist"
+  ],
+  "summary": "Moving average convergence divergence"
+ },
+ "macd_slope": {
+  "outputs": [
+   "macd_slope",
+   "macd_signal_slope",
+   "macd_hist_slope"
+  ],
+  "summary": "Moving average convergence divergence slope"
+ },
+ "macdext": {
+  "outputs": [
+   "macd",
+   "macd_signal",
+   "macd_hist"
+  ],
+  "summary": "Moving average convergence divergence extension"
+ },
+ "mama": {
+  "outputs": [
+   "mama",
+   "fama"
+  ],
+  "summary": "MESA adaptive moving average"
+ },
+ "max": {
+  "outputs": [
+   "max"
+  ],
+  "summary": "Maximum"
+ },
+ "maxindex": {
+  "outputs": [
+   "maxidx"
+  ],
+  "summary": "Maximum Index"
+ },
+ "mcginley_dynamic": {
+  "outputs": [
+   "mcginley_dynamic"
+  ],
+  "summary": "McGinley dynamic indicator"
+ },
+ "medprice": {
+  "outputs": [
+   "medprice"
+  ],
+  "summary": "Median price"
+ },
+ "mfi": {
+  "outputs": [
+   "mfi"
+  ],
+  "summary": "Money flow index"
+ },
+ "midpoint": {
+  "outputs": [
+   "midpoint"
+  ],
+  "summary": "Midpoint"
+ },
+ "midprice": {
+  "outputs": [
+   "midprice"
+  ],
+  "summary": "Midprice"
+ },
+ "min": {
+  "outputs": [
+   "min"
+  ],
+  "summary": "Minimum"
+ },
+ "minindex": {
+  "outputs": [
+   "minidx"
+  ],
+  "summary": "Minimum index"
+ },
+ "minmax": {
+  "outputs": [
+   "min",
+   "max"
+  ],
+  "summary": "Minimum and maximum"
+ },
+ "minmaxindex": {
+  "outputs": [
+   "minidx",
+   "maxidx"
+  ],
+  "summary": "Minimum and maximum index"
+ },
+ "minus_di": {
+  "outputs": [
+   "minus_di"
+  ],
+  "summary": "Minus directional indicator"
+ },
+ "minus_dm": {
+  "outputs": [
+   "minus_dm"
+  ],
+  "summary": "Minus directional movement"
+ },
+ "mom": {
+  "outputs": [
+   "mom"
+  ],
+  "summary": "Momentum"
+ },
+ "mult": {
+  "outputs": [
+   "mult"
+  ],
+  "summary": "Multiplication"
+ },
+ "natr": {
+  "outputs": [
+   "natr"
+  ],
+  "summary": "Normalized average true range"
+ },
+ "obv": {
+  "outputs": [
+   "obv"
+  ],
+  "summary": "On balance volume"
+ },
+ "percent_b": {
+  "outputs": [
+   "percent_b"
+  ],
+  "summary": "Percent B"
+ },
+ "pivot_points_hl": {
+  "outputs": [
+   "pivot_point_h",
+   "pivot_point_l"
+  ],
+  "summary": "Pivot points high low"
+ },
+ "plus_di": {
+  "outputs": [
+   "plus_di"
+  ],
+  "summary": "Plus directional indicator"
+ },
+ "plus_dm": {
+  "outputs": [
+   "plus_dm"
+  ],
+  "summary": "Plus directional movement"
+ },
+ "ppo": {
+  "outputs": [
+   "ppo"
+  ],
+  "summary": "Percentage price oscillator"
+ },
+ "roc": {
+  "outputs": [
+   "roc"
+  ],
+  "summary": "Rate of change"
+ },
+ "rocp": {
+  "outputs": [
+   "rocp"
+  ],
+  "summary": "Rate of change percentage"
+ },
+ "rocr": {
+  "outputs": [
+   "rocr"
+  ],
+  "summary": "Rate of change ratio"
+ },
+ "rocr100": {
+  "outputs": [
+   "rocr100"
+  ],
+  "summary": "Rate of change ratio 100"
+ },
+ "rsi": {
+  "outputs": [
+   "rsi"
+  ],
+  "summary": "Relative strength index"
+ },
+ "rvol": {
+  "outputs": [
+   "rvol"
+  ],
+  "summary": "Relative volume"
+ },
+ "sar": {
+  "outputs": [
+   "sar"
+  ],
+  "summary": "Parabolic stop and reverse"
+ },
+ "sarext": {
+  "outputs": [
+   "sarext"
+  ],
+  "summary": "Parabolic stop and reverse extended"
+ },
+ "sma": {
+  "outputs": [
+   "sma"
+  ],
+  "summary": "Simple moving average"
+ },
+ "sqrt": {
+  "outputs": [
+   "sqrt"
+  ],
+  "summary": "Square root"
+ },
+ "stddev": {
+  "outputs": [
+   "stddev"
+  ],
+  "summary": "Standard deviation"
+ },
+ "stoch": {
+  "outputs": [
+   "slow_k",
+   "slow_d"
+  ],
+  "summary": "Stochastic oscillator"
+ },
+ "stochf": {
+  "outputs": [
+   "fast_k",
+   "fast_d"
+  ],
+  "summary": "Stochastic fast"
+ },
+ "stochrsi": {
+  "outputs": [
+   "k",
+   "d"
+  ],
+  "summary": "Stochastic relative strength index"
+ },
+ "sub": {
+  "outputs": [
+   "sub"
+  ],
+  "summary": "Subtraction"
+ },
+ "sum": {
+  "outputs": [
+   "sum"
+  ],
+  "summary": "Summation"
+ },
+ "supertrend": {
+  "outputs": [
+   "supertrend"
+  ],
+  "summary": "Supertrend"
+ },
+ "supertrend_heikinashicandles": {
+  "outputs": [
+   "supertrend",
+   "heikinhighs",
+   "heikinopens",
+   "heikincloses",
+   "heikinlows"
+  ],
+  "summary": "Supertrend Heikin Ashi candles"
+ },
+ "t3ma": {
+  "outputs": [
+   "t3ma"
+  ],
+  "summary": "Triple exponential moving average"
+ },
+ "tema": {
+  "outputs": [
+   "tema"
+  ],
+  "summary": "Triple exponential moving average"
+ },
+ "trange": {
+  "outputs": [
+   "trange"
+  ],
+  "summary": "True range"
+ },
+ "trima": {
+  "outputs": [
+   "trima"
+  ],
+  "summary": "Triangular moving average"
+ },
+ "tsf": {
+  "outputs": [
+   "tsf"
+  ],
+  "summary": "Time series forecast"
+ },
+ "typprice": {
+  "outputs": [
+   "typprice"
+  ],
+  "summary": "Typical price"
+ },
+ "ultosc": {
+  "outputs": [
+   "ultosc"
+  ],
+  "summary": "Ultimate oscillator endpoint"
+ },
+ "var": {
+  "outputs": [
+   "var"
+  ],
+  "summary": "Variance"
+ },
+ "vwap": {
+  "outputs": [
+   "vwap_lower",
+   "vwap",
+   "vwap_upper"
+  ],
+  "summary": "Volume weighted average price"
+ },
+ "wclprice": {
+  "outputs": [
+   "wclprice"
+  ],
+  "summary": "Weighted close price"
+ },
+ "willr": {
+  "outputs": [
+   "willr"
+  ],
+  "summary": "Williams %R"
+ },
+ "wma": {
+  "outputs": [
+   "wma"
+  ],
+  "summary": "Weighted moving average"
+ }
+}

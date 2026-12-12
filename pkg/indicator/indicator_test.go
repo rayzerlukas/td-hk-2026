@@ -1,0 +1,137 @@
+package indicator
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestNames(t *testing.T) {
+	want := []string{"bbands", "ema", "macd", "roc", "rsi", "sma"}
+	if got := Names(); !slices.Equal(got, want) {
+		t.Errorf("Names() = %v, want %v", got, want)
+	}
+}
+
+func TestLookup(t *testing.T) {
+	tests := []struct {
+		name    string
+		outputs []string
+	}{
+		{"sma", []string{"sma"}},
+		{"ema", []string{"ema"}},
+		{"roc", []string{"roc"}},
+		{"rsi", []string{"rsi"}},
+		{"macd", []string{"macd", "macd_signal", "macd_hist"}},
+		{"bbands", []string{"upper_band", "middle_band", "lower_band"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, ok := Lookup(tt.name)
+			if !ok {
+				t.Fatalf("Lookup(%q) not found", tt.name)
+			}
+			if d.Name != tt.name {
+				t.Errorf("Name = %q, want %q", d.Name, tt.name)
+			}
+			if !slices.Equal(d.Outputs, tt.outputs) {
+				t.Errorf("Outputs = %v, want %v", d.Outputs, tt.outputs)
+			}
+		})
+	}
+	if _, ok := Lookup("adx"); ok {
+		t.Error(`Lookup("adx") found an indicator the stream does not compute`)
+	}
+}
+
+func TestResolve(t *testing.T) {
+	tests := []struct {
+		name      string
+		indicator string
+		given     map[string]any
+		want      Params
+	}{
+		{"sma defaults", "sma", nil, Params{{"time_period", 9}}},
+		{"ema defaults", "ema", map[string]any{}, Params{{"time_period", 9}}},
+		{"roc defaults", "roc", nil, Params{{"time_period", 9}}},
+		{"rsi defaults", "rsi", nil, Params{{"time_period", 14}}},
+		{"macd defaults", "macd", nil, Params{{"fast_period", 12}, {"slow_period", 26}, {"signal_period", 9}}},
+		{"bbands defaults", "bbands", nil, Params{{"time_period", 20}, {"sd", 2}}},
+		{"override", "rsi", map[string]any{"time_period": 21.0}, Params{{"time_period", 21}}},
+		{"override at the minimum", "rsi", map[string]any{"time_period": 2.0}, Params{{"time_period", 2}}},
+		{"partial override keeps the other defaults", "macd", map[string]any{"slow_period": 30.0},
+			Params{{"fast_period", 12}, {"slow_period", 30}, {"signal_period", 9}}},
+		{"fractional where allowed", "bbands", map[string]any{"sd": 2.5}, Params{{"time_period", 20}, {"sd", 2.5}}},
+		{"zero deviation is the minimum", "bbands", map[string]any{"sd": 0.0}, Params{{"time_period", 20}, {"sd", 0}}},
+		{"series_type close adds nothing", "sma", map[string]any{"series_type": "close"}, Params{{"time_period", 9}}},
+		{"fixed values ignore case", "bbands", map[string]any{"series_type": "CLOSE", "ma_type": "sma"},
+			Params{{"time_period", 20}, {"sd", 2}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, ok := Lookup(tt.indicator)
+			if !ok {
+				t.Fatalf("Lookup(%q) not found", tt.indicator)
+			}
+			got, err := d.Resolve(tt.given)
+			if err != nil {
+				t.Fatalf("Resolve(%v) error: %v", tt.given, err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Resolve(%v) = %v, want %v", tt.given, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		indicator string
+		given     map[string]any
+		want      string
+	}{
+		{"unknown parameter", "rsi", map[string]any{"period": 14.0},
+			`unknown parameter "period" for rsi; supported: series_type, time_period`},
+		{"unknown parameter lists all of bbands", "bbands", map[string]any{"width": 2.0},
+			`unknown parameter "width" for bbands; supported: ma_type, sd, series_type, time_period`},
+		{"ma_type exists for bbands only", "sma", map[string]any{"ma_type": "SMA"},
+			`unknown parameter "ma_type" for sma; supported: series_type, time_period`},
+		{"first unknown by name", "macd", map[string]any{"zeta": 1.0, "alpha": 1.0},
+			`unknown parameter "alpha" for macd; supported: fast_period, series_type, signal_period, slow_period`},
+		{"string for a number", "rsi", map[string]any{"time_period": "14"},
+			`parameter "time_period" must be a number, got "14"`},
+		{"boolean for a number", "sma", map[string]any{"time_period": true},
+			`parameter "time_period" must be a number, got true`},
+		{"fraction for a whole number", "ema", map[string]any{"time_period": 9.5},
+			`parameter "time_period" must be a whole number, got 9.5`},
+		{"below the minimum", "rsi", map[string]any{"time_period": 1.0},
+			`parameter "time_period" must be at least 2, got 1`},
+		{"zero period", "roc", map[string]any{"time_period": 0.0},
+			`parameter "time_period" must be at least 1, got 0`},
+		{"negative deviation", "bbands", map[string]any{"sd": -1.0},
+			`parameter "sd" must be at least 0, got -1`},
+		{"second parameter of macd", "macd", map[string]any{"fast_period": 12.0, "slow_period": 0.0},
+			`parameter "slow_period" must be at least 1, got 0`},
+		{"other series", "sma", map[string]any{"series_type": "open"},
+			`parameter "series_type" supports only "close" on the stream, got "open"`},
+		{"series as a number", "sma", map[string]any{"series_type": 1.0},
+			`parameter "series_type" supports only "close" on the stream, got 1`},
+		{"other moving average", "bbands", map[string]any{"ma_type": "EMA"},
+			`parameter "ma_type" supports only "SMA" on the stream, got "EMA"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, ok := Lookup(tt.indicator)
+			if !ok {
+				t.Fatalf("Lookup(%q) not found", tt.indicator)
+			}
+			got, err := d.Resolve(tt.given)
+			if err == nil {
+				t.Fatalf("Resolve(%v) = %v, want error %q", tt.given, got, tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("Resolve(%v) error = %q, want %q", tt.given, err, tt.want)
+			}
+		})
+	}
+}
