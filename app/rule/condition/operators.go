@@ -35,6 +35,13 @@ func OperatorNames() []string {
 	return slices.Sorted(maps.Keys(operators))
 }
 
+// Crossing reports whether the operator called name is true only at the
+// moment of a crossing, so that it needs a previous tick or candle. It is
+// false for an unknown name.
+func Crossing(name string) bool {
+	return operators[name].crossing
+}
+
 // A value that does not exist makes every comparison false, so each operator
 // requires ok before it compares. The comparisons are plain float64
 // comparisons without a tolerance: the reference alerts are computed the same way.
