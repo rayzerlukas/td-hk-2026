@@ -25,6 +25,10 @@ type Definition struct {
 	// Outputs are in the API's order; the first is the default unless one is
 	// named like the indicator.
 	Outputs []string
+
+	// calculator builds the indicator's Calculator; it is set by the
+	// indicator's own file so that New needs no list of indicators.
+	calculator func(Params) Calculator
 }
 
 // ParamDef describes one numeric parameter of an indicator.
