@@ -28,8 +28,8 @@ type Config struct {
 // Load builds a Config from getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Port:             8080,
-		DataDir:          "./data",
+		Port:    8080,
+		DataDir: "./data",
 		// Trimmed: a secret pasted with a trailing newline is not a valid
 		// header value, and the stream would never connect.
 		TwelveDataAPIKey: strings.TrimSpace(getenv("TWELVEDATA_API_KEY")),
