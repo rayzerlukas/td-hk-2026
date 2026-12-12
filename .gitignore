@@ -1,0 +1,20 @@
+# build output
+/bin/
+
+# local state
+/data/
+*.db
+*.db-shm
+*.db-wal
+/.cache/
+state.json
+
+# secrets: never commit
+.env
+.env.*
+!.env.example
+
+# AI transcripts: never commit
+ai-transcripts/
+ai-transcripts*.zip
+*.jsonl
