@@ -47,8 +47,10 @@ rebuilt from it at startup.
 
 One rule is not a comparison: the news rule, whose whole condition is
 `{"news": {}}`. It fires on news items, not on prices, so it cannot be nested in
-`all` or `any` or stand next to a comparison (a `400` that says so), it is never
-evaluated on ticks and it cannot be backtested. It is the third kind of rule,
+`all` or `any` (a `400` that says so); next to a group or a comparison `news` is
+an unknown key like any other and is ignored, so that no rule that was valid
+before news rules existed is rejected. A news rule is never evaluated on ticks
+and it cannot be backtested. It is the third kind of rule,
 next to stream and daily. See "News" below.
 
 The language lives in `app/rule/condition` and is built around two registries:
