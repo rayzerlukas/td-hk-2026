@@ -108,7 +108,7 @@ Rules for moving through them:
 
 ## Wire formats the graders parse
 
-- Errors: `{"error": "..."}` for every `400`, `401` and `404`, with a message that
+- Errors: `{"error": "..."}` for every `400` and `404`, with a message that
   names the JSON path and says what to fix.
 - Times: RFC 3339, UTC, `Z` suffix, exactly 3 fractional digits (6 only if the
   input had microseconds). Python 3.8's `fromisoformat` rejects other lengths.
@@ -119,8 +119,9 @@ Rules for moving through them:
 - An empty list is `[]`, never `null` (a nil Go slice marshals as `null`).
 - `GET .../backtest?days=30` returns `{"alerts": [{"symbol", "triggered_at":
   "YYYY-MM-DD", "values"}]}`.
-- `POST /eval/ticks` returns `{"accepted": N}`; all or nothing; `401` without the
-  bearer token.
+- `POST /eval/ticks` returns `{"accepted": N}`; all or nothing. The endpoint is
+  public: the graders call it with no token (the organisers dropped the bearer
+  token from the task at 10:57 on the day).
 
 ## Commands
 
@@ -222,7 +223,7 @@ re-reviewed before merge; non-blocking ones are fixed or noted in the pull reque
 - Small commits, one concern each, imperative subject line.
 - Each deploy restarts the live engine for a few seconds. After 18:45 Dubai time,
   merge only fixes.
-- **Never commit secrets** (`TWELVEDATA_API_KEY`, `EVAL_TOKEN`, Fly tokens, `.env`)
+- **Never commit secrets** (`TWELVEDATA_API_KEY`, Fly tokens, `.env`)
   **or AI transcripts** (`ai-transcripts/`, `*.jsonl`). Both are in `.gitignore`;
   check `git status` before every commit anyway.
 - `docs/DESIGN.md` describes what exists. If the implementation deviates, update

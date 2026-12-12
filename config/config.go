@@ -16,9 +16,6 @@ type Config struct {
 	DataDir string
 	// TwelveDataAPIKey authenticates REST and WebSocket calls to Twelve Data.
 	TwelveDataAPIKey string
-	// EvalToken is the bearer token required by POST /eval/ticks. When empty
-	// the endpoint rejects every request.
-	EvalToken string
 	// LogLevel is the minimum level written to the log.
 	LogLevel slog.Level
 }
@@ -29,7 +26,6 @@ func Load(getenv func(string) string) (Config, error) {
 		Port:             8080,
 		DataDir:          "./data",
 		TwelveDataAPIKey: getenv("TWELVEDATA_API_KEY"),
-		EvalToken:        getenv("EVAL_TOKEN"),
 		LogLevel:         slog.LevelInfo,
 	}
 	if v := getenv("PORT"); v != "" {

@@ -25,9 +25,9 @@ func TestLoad(t *testing.T) {
 			name: "everything set",
 			env: map[string]string{
 				"PORT": "9000", "DATA_DIR": "/data", "LOG_LEVEL": "debug",
-				"TWELVEDATA_API_KEY": "k", "EVAL_TOKEN": "t",
+				"TWELVEDATA_API_KEY": "k",
 			},
-			want: Config{Port: 9000, DataDir: "/data", LogLevel: slog.LevelDebug, TwelveDataAPIKey: "k", EvalToken: "t"},
+			want: Config{Port: 9000, DataDir: "/data", LogLevel: slog.LevelDebug, TwelveDataAPIKey: "k"},
 		},
 		{name: "port not a number", env: map[string]string{"PORT": "http"}, wantErr: true},
 		{name: "port out of range", env: map[string]string{"PORT": "70000"}, wantErr: true},

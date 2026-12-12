@@ -10,7 +10,6 @@ import (
 
 	"github.com/rayzerlukas/td-hk-2026/app"
 	"github.com/rayzerlukas/td-hk-2026/config"
-	"github.com/rayzerlukas/td-hk-2026/pkg/httpx"
 )
 
 var serveCmd = &cobra.Command{
@@ -37,7 +36,7 @@ var serveCmd = &cobra.Command{
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 
-		return httpx.Serve(ctx, log, cfg.Addr(), engine.Handler())
+		return engine.Run(ctx)
 	},
 }
 

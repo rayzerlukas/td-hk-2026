@@ -292,7 +292,7 @@ which makes "once per item" a property of the primary key.
 
 Gin, created with `gin.New()` and an explicit chain: panic recovery, request
 logging through `log/slog`, a request body limit large enough for big eval
-batches, and bearer-token authentication on `/eval/ticks` only.
+batches. No endpoint requires authentication.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -302,7 +302,7 @@ batches, and bearer-token authentication on `/eval/ticks` only.
 | `DELETE /users/{user_id}/rules/{rule_id}` | delete |
 | `GET /users/{user_id}/alerts?since=` | alerts with `detected_at >= since`, oldest first |
 | `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` | firings over the last N trading days |
-| `POST /eval/ticks` | feed ticks for `EVAL:` symbols, bearer token required |
+| `POST /eval/ticks` | feed ticks for `EVAL:` symbols |
 | `GET /openapi.json` | OpenAPI 3.1 description of all of the above and the rule schema |
 | `GET /meta` | registered operands, operators, intervals and indicators |
 | `GET /healthz`, `GET /status` | liveness; stream, subscription and credit state |
@@ -340,7 +340,7 @@ active rules with a one-click backtest, and a live feed of alerts.
 ```
 main.go                 calls cmd.Execute(), nothing else
 cmd/                    cobra commands; "serve" wires the application
-config/                 environment: TWELVEDATA_API_KEY, EVAL_TOKEN, PORT, DATA_DIR
+config/                 environment: TWELVEDATA_API_KEY, PORT, DATA_DIR
 app/
   rule/                 controller, service, repository, condition/ (the language)
   alert/                controller, service, repository
@@ -371,8 +371,7 @@ terminated by Fly, restart policy "always", never auto-stopped. The image is a
 static binary on Alpine. Inside the container a few lines of shell keep the engine
 running: when the engine process is killed with `kill -9` it is started again at
 once, without the machine itself going down, which keeps the restart to about a
-second. Secrets (`TWELVEDATA_API_KEY`, `EVAL_TOKEN`) are Fly secrets and are never
-in the repository.
+second. The Twelve Data key is a Fly secret and is never in the repository.
 
 GitHub Actions runs `gofmt`, `golangci-lint` and `go test -race` on every pull
 request and on `main`, and deploys `main` to Fly when they pass.

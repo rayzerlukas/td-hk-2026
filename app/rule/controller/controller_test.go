@@ -17,9 +17,8 @@ import (
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
-	"github.com/rayzerlukas/td-hk-2026/app/rule/repository"
+	"github.com/rayzerlukas/td-hk-2026/app/rule/ruletest"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/service"
-	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
 )
 
 func newRouter(svc *service.Service, logTo io.Writer) http.Handler {
@@ -29,20 +28,10 @@ func newRouter(svc *service.Service, logTo io.Writer) http.Handler {
 	return r
 }
 
-// newAPI returns the rules API on a real database in a temporary directory.
-func newAPI(t *testing.T) http.Handler {
-	t.Helper()
-	db, err := storage.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close storage: %v", err)
-		}
-	})
-	repo := repository.New(db)
-	return newRouter(service.New(service.NewDirectStore(db, repo), repo), io.Discard)
+// newAPI returns the rules API on an in-memory store.
+func newAPI() http.Handler {
+	store := ruletest.NewStore()
+	return newRouter(service.New(store, store), io.Discard)
 }
 
 func do(t *testing.T, api http.Handler, method, path, body string) *httptest.ResponseRecorder {
@@ -85,7 +74,7 @@ func wantBody(t *testing.T, w *httptest.ResponseRecorder, status int, body strin
 
 // The sequence the organisers' public script runs (run_crud).
 func TestCRUD(t *testing.T) {
-	api := newAPI(t)
+	api := newAPI()
 	const body = `{"name": "crud", "symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1e9}}}`
 
 	id := create(t, api, "trader", body)
@@ -105,7 +94,7 @@ func TestCRUD(t *testing.T) {
 }
 
 func TestListNewUser(t *testing.T) {
-	w := do(t, newAPI(t), http.MethodGet, "/users/nobody/rules", "")
+	w := do(t, newAPI(), http.MethodGet, "/users/nobody/rules", "")
 	wantBody(t, w, http.StatusOK, `{"rules":[]}`)
 	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
 		t.Errorf("Content-Type = %q, want application/json", got)
@@ -113,7 +102,7 @@ func TestListNewUser(t *testing.T) {
 }
 
 func TestListOldestFirst(t *testing.T) {
-	api := newAPI(t)
+	api := newAPI()
 	var ids []string
 	for _, name := range []string{"one", "two", "three"} {
 		ids = append(ids, create(t, api, "trader",
@@ -170,7 +159,7 @@ func TestCreateRejected(t *testing.T) {
 		{"invalid UTF-8", "{\"name\": \"caf\xe9\", \"symbols\": [\"EUR/USD\"], \"condition\": {\"left\": {\"price\": {}}, \"op\": \"gt\", \"right\": {\"value\": 1}}}",
 			`{"error":"body: not valid UTF-8"}`},
 	}
-	api := newAPI(t)
+	api := newAPI()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			wantBody(t, do(t, api, http.MethodPost, "/users/trader/rules", tt.body), http.StatusBadRequest, tt.want)
@@ -187,7 +176,7 @@ func TestCreateBodyLimit(t *testing.T) {
 		const head, tail = `{"name": "`, `", "symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1}}}`
 		return head + strings.Repeat("x", size-len(head)-len(tail)) + tail
 	}
-	api := newAPI(t)
+	api := newAPI()
 
 	atLimit := do(t, api, http.MethodPost, "/users/trader/rules", ruleOfSize(maxRuleBytes))
 	if atLimit.Code != http.StatusCreated {
@@ -202,14 +191,14 @@ func TestCreateBodyLimit(t *testing.T) {
 // A body that cannot be read (the client went away) is the client's problem,
 // not an internal error.
 func TestCreateBodyUnreadable(t *testing.T) {
-	api := newAPI(t)
+	api := newAPI()
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/users/trader/rules", iotest.ErrReader(errors.New("connection reset"))))
 	wantBody(t, w, http.StatusBadRequest, `{"error":"body: could not be read: connection reset"}`)
 }
 
 func TestNotFound(t *testing.T) {
-	api := newAPI(t)
+	api := newAPI()
 	id := create(t, api, "alice", `{"symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1}}}`)
 
 	tests := []struct {
