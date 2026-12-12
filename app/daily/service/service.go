@@ -66,8 +66,10 @@ const typeETF = "ETF"
 // symbolWorkers bounds how many symbols of one rule are fetched and
 // evaluated at the same time. The credit limiter decides how fast the calls
 // really go; this only keeps a rule with thousands of symbols from starting
-// thousands of goroutines at once.
-const symbolWorkers = 8
+// thousands of goroutines at once. It is larger than one request's batch of
+// symbols, so that the series of a rule with many symbols share requests
+// (the API charges one credit per request, however many symbols it carries).
+const symbolWorkers = 256
 
 var (
 	// ErrNotBacktestable is returned for a rule with an intraday indicator:

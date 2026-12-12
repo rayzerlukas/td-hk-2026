@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -27,7 +28,7 @@ const (
 	defaultHTTPTimeout = 30 * time.Second
 	defaultMaxInFlight = 8
 
-	// maxBodyBytes bounds one answer; a 5000-row series is well under 1 MB.
+	// maxBodyBytes bounds one answer; a full batch (maxBatchRows) is about 5 MB.
 	maxBodyBytes = 64 << 20
 	// maxMessageBytes bounds an error message taken from an answer, which can
 	// be a whole HTML page when a proxy answers instead of the API.
@@ -36,6 +37,25 @@ const (
 	dailyInterval = "1day"
 	// documentTTL is how old fundamentals may be: the task allows one day.
 	documentTTL = 24 * time.Hour
+)
+
+// A series request for several symbols costs one credit in total, however
+// many it names. Measured on the live API on 12 Dec 2026: 111 symbols
+// (stocks, ETFs, crypto, forex, a metal and one unknown name) with 60 rows
+// each cost 1 credit and were answered in 0.6 s with 800 KB, about 120 bytes
+// a row. Fundamentals do not batch: /earnings and /statistics answer 404 to
+// two symbols.
+const (
+	// maxBatchSymbols is the most symbols one request names.
+	maxBatchSymbols = 100
+	// maxBatchRows bounds symbols x outputsize in one request, which keeps
+	// an answer near 5 MB: daily series of 60 or 400 rows go 100 symbols at
+	// a time, a 5,000-row warm-up 8 at a time.
+	maxBatchRows = 40000
+	// batchLinger is how long a new batch waits before it asks for its
+	// credit. Without it the first of several callers arriving together
+	// would be sent alone whenever a credit is free at once.
+	batchLinger = 15 * time.Millisecond
 )
 
 // ErrNoData means the API has no such data: an unknown symbol or endpoint (a
@@ -129,18 +149,24 @@ type Param struct{ Name, Value string }
 
 // ClientStats is a snapshot for the status endpoint.
 type ClientStats struct {
-	Requests    int64 // HTTP requests sent; each spent a credit
-	CacheHits   int64 // calls answered from the cache
-	Merged      int64 // calls that joined an identical request already in flight
-	NoData      int64 // "no such data" answers received from the API
-	Errors      int64 // calls that failed: network, 5xx, 401/403, rejected parameters, unreadable answers
-	RateLimited int64 // 429 answers
-	Limiter     LimiterStats
+	Requests int64 // HTTP requests sent; each spent a credit
+	// Batches counts the requests that named more than one symbol, and
+	// BatchedSymbols the symbols they named: BatchedSymbols - Batches is
+	// the number of credits batching saved.
+	Batches        int64
+	BatchedSymbols int64
+	CacheHits      int64 // calls answered from the cache
+	Merged         int64 // calls that joined an identical request already in flight
+	NoData         int64 // "no such data" answers received from the API
+	Errors         int64 // calls that failed: network, 5xx, 401/403, rejected parameters, unreadable answers
+	RateLimited    int64 // 429 answers
+	Limiter        LimiterStats
 }
 
 // Client is the one way to the Twelve Data REST API: every call is answered
 // from the cache when it can be, merged with an identical call in flight, and
-// otherwise paid for with a credit from the limiter.
+// otherwise paid for with a credit from the limiter. Series calls that differ
+// only in their symbol share one request, and with it one credit.
 type Client struct {
 	baseURL string
 	apiKey  string
@@ -152,33 +178,57 @@ type Client struct {
 	slots   chan struct{} // one token per HTTP request in flight
 
 	mu    sync.Mutex
-	calls map[string]*call // in flight, by request key
+	calls map[string]*call  // in flight, by request key
+	open  map[string]*batch // still taking calls, by batch key
 
-	requests, cacheHits, merged, noData, failed, rateLimited atomic.Int64
+	requests, batches, batchedSymbols              atomic.Int64
+	cacheHits, merged, noData, failed, rateLimited atomic.Int64
 }
 
-// call is one request in flight, shared by every caller that asked for it.
-// It runs on its own context so that no single caller can cancel it for the
-// others; it is cancelled when the last caller has gone.
+// call is one symbol's request in flight, shared by every caller that asked
+// for it.
 type call struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{} // closed once body and err are set
+	key  string // the request for this symbol alone: what it is merged and cached under
+	r    request
+	done chan struct{} // closed once body and err are set
 
 	// Guarded by Client.mu.
-	class        Class              // the highest class of any caller
-	reprioritize context.CancelFunc // ends a wait for credit at a lower class
-	callers      int
+	class   Class // the highest class of any caller
+	callers int
+	batch   *batch // carries the call; nil once it has its result or nobody waits for it
 
 	body []byte
 	err  error
+}
+
+// batch is one HTTP request in the making: calls that differ only in their
+// symbol and so can be paid for with a single credit. It runs on its own
+// context so that no single caller can cancel it for the others; it is
+// cancelled when the last caller of its last call has gone.
+type batch struct {
+	endpoint string
+	shared   url.Values // the parameters every call in it has; all but the symbol
+	key      string     // endpoint and shared, as the batch is found in Client.open
+	limit    int        // the most calls it carries
+	ctx      context.Context
+	cancel   context.CancelFunc
+	full     chan struct{} // closed when the limit is reached: nothing more to linger for
+
+	// Guarded by Client.mu.
+	calls        []*call            // those somebody still waits for, in arrival order
+	class        Class              // the highest class of any caller of any call
+	reprioritize context.CancelFunc // ends a wait for credit at a lower class
 }
 
 // request is what a call asks the API for.
 type request struct {
 	endpoint string // "/time_series"
 	params   url.Values
-	expires  time.Time // zero: never cached
+	symbol   string
+	// maxSymbols is the most symbols a request like this one may name; with
+	// 0 or 1 it is sent alone.
+	maxSymbols int
+	expires    time.Time // zero: never cached
 	// badRequestIsNoData says what a 400-style answer means. For a document
 	// it is one of the ways the API says a symbol has no such fundamentals.
 	// For a series it is a parameter the API rejects, which whoever wrote
@@ -204,6 +254,7 @@ func NewClient(cfg ClientConfig) *Client {
 		log:     cfg.Logger,
 		now:     cfg.Now,
 		calls:   map[string]*call{},
+		open:    map[string]*batch{},
 	}
 	if c.baseURL == "" {
 		c.baseURL = DefaultBaseURL
@@ -228,9 +279,11 @@ func NewClient(cfg ClientConfig) *Client {
 // TimeSeries returns up to outputsize candles of symbol, oldest first.
 func (c *Client) TimeSeries(ctx context.Context, class Class, symbol, interval string, outputsize int) (Candles, error) {
 	r := request{
-		endpoint: "/time_series",
-		params:   seriesParams(symbol, interval, outputsize),
-		expires:  seriesExpiry(c.now(), interval),
+		endpoint:   "/time_series",
+		params:     seriesParams(symbol, interval, outputsize),
+		symbol:     symbol,
+		maxSymbols: batchLimit(symbol, outputsize),
+		expires:    seriesExpiry(c.now(), interval),
 	}
 	return fetch(ctx, c, class, r, parseBars)
 }
@@ -249,7 +302,13 @@ func (c *Client) Indicator(ctx context.Context, class Class, name, symbol, inter
 		q.Set(p.Name, p.Value)
 	}
 	q.Set("include_ohlc", "true")
-	r := request{endpoint: "/" + name, params: q, expires: seriesExpiry(c.now(), interval)}
+	r := request{
+		endpoint:   "/" + name,
+		params:     q,
+		symbol:     symbol,
+		maxSymbols: batchLimit(symbol, outputsize),
+		expires:    seriesExpiry(c.now(), interval),
+	}
 	return fetch(ctx, c, class, r, parseIndicatorRows)
 }
 
@@ -261,6 +320,7 @@ func (c *Client) Document(ctx context.Context, class Class, endpoint, symbol str
 	r := request{
 		endpoint:           "/" + endpoint,
 		params:             url.Values{"symbol": {symbol}},
+		symbol:             symbol,
 		expires:            c.now().Add(documentTTL),
 		badRequestIsNoData: true,
 	}
@@ -270,13 +330,15 @@ func (c *Client) Document(ctx context.Context, class Class, endpoint, symbol str
 // Stats is a snapshot for the status endpoint.
 func (c *Client) Stats() ClientStats {
 	return ClientStats{
-		Requests:    c.requests.Load(),
-		CacheHits:   c.cacheHits.Load(),
-		Merged:      c.merged.Load(),
-		NoData:      c.noData.Load(),
-		Errors:      c.failed.Load(),
-		RateLimited: c.rateLimited.Load(),
-		Limiter:     c.limiter.Stats(),
+		Requests:       c.requests.Load(),
+		Batches:        c.batches.Load(),
+		BatchedSymbols: c.batchedSymbols.Load(),
+		CacheHits:      c.cacheHits.Load(),
+		Merged:         c.merged.Load(),
+		NoData:         c.noData.Load(),
+		Errors:         c.failed.Load(),
+		RateLimited:    c.rateLimited.Load(),
+		Limiter:        c.limiter.Stats(),
 	}
 }
 
@@ -327,133 +389,335 @@ func (c *Client) join(ctx context.Context, key string, class Class, r request) (
 	cl, ok := c.calls[key]
 	if ok {
 		c.merged.Add(1)
-		if class < cl.class {
-			cl.class = class
-			if cl.reprioritize != nil {
-				cl.reprioritize()
-			}
-		}
 	} else {
-		shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		cl = &call{ctx: shared, cancel: cancel, class: class, done: make(chan struct{})}
+		cl = &call{key: key, r: r, class: class, done: make(chan struct{})}
 		c.calls[key] = cl
-		go c.run(key, r, cl)
+		c.enlist(ctx, cl, r.maxSymbols)
 	}
 	cl.callers++
+	cl.class = min(cl.class, class)
+	if b := cl.batch; class < b.class {
+		// The whole batch moves up to the class of its most urgent caller,
+		// so a user's backtest never queues behind a prefetch it shares a
+		// request with.
+		b.class = class
+		if b.reprioritize != nil {
+			b.reprioritize()
+		}
+	}
 	c.mu.Unlock()
 
 	select {
 	case <-cl.done:
 		return cl.body, cl.err
 	case <-ctx.Done():
-		c.mu.Lock()
-		cl.callers--
-		if cl.callers == 0 {
-			// Nobody is left to use the answer: stop waiting for a credit for
-			// it, and let the next caller start afresh.
-			cl.cancel()
-			if c.calls[key] == cl {
-				delete(c.calls, key)
-			}
-		}
-		c.mu.Unlock()
+		c.leave(cl)
 		return nil, ctx.Err()
 	}
 }
 
-// run performs a shared call and hands its result to every caller.
-func (c *Client) run(key string, r request, cl *call) {
-	body, err := c.fetchAPI(cl, key, r)
-	c.mu.Lock()
-	if c.calls[key] == cl {
-		delete(c.calls, key)
+// enlist puts a call into the batch that is collecting calls like it, or
+// starts one that may carry limit calls. c.mu must be held.
+func (c *Client) enlist(ctx context.Context, cl *call, limit int) {
+	limit = max(1, limit)
+	shared := maps.Clone(cl.r.params)
+	shared.Del("symbol")
+	key := cl.r.endpoint + "?" + shared.Encode()
+	b := c.open[key]
+	if b == nil || limit == 1 {
+		batchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		b = &batch{
+			endpoint: cl.r.endpoint,
+			shared:   shared,
+			key:      key,
+			limit:    limit,
+			ctx:      batchCtx,
+			cancel:   cancel,
+			full:     make(chan struct{}),
+			class:    cl.class,
+		}
+		if limit > 1 {
+			c.open[key] = b
+		}
+		go c.run(b)
 	}
-	c.mu.Unlock()
-	cl.body, cl.err = body, err
-	close(cl.done)
-	cl.cancel()
+	b.calls = append(b.calls, cl)
+	cl.batch = b
+	if len(b.calls) == b.limit {
+		// Whoever comes next starts the next batch, which needs its own credit.
+		close(b.full)
+		if c.open[key] == b {
+			delete(c.open, key)
+		}
+	}
 }
 
-// fetchAPI asks the API until it gets an answer other than 429.
-func (c *Client) fetchAPI(cl *call, key string, r request) ([]byte, error) {
-	for {
-		minute, err := c.acquire(cl)
-		if err != nil {
-			return nil, err
+// leave withdraws a caller whose context has ended.
+func (c *Client) leave(cl *call) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cl.callers--
+	b := cl.batch
+	if cl.callers > 0 || b == nil {
+		return
+	}
+	// Nobody is left to use the answer: the symbol is not asked for, and
+	// the next caller starts afresh.
+	if c.calls[cl.key] == cl {
+		delete(c.calls, cl.key)
+	}
+	cl.batch = nil
+	b.calls = slices.DeleteFunc(b.calls, func(other *call) bool { return other == cl })
+	if len(b.calls) == 0 {
+		// Nor is anybody left in the batch: it stops waiting for a credit.
+		b.cancel()
+		if c.open[b.key] == b {
+			delete(c.open, b.key)
 		}
-		status, body, err := c.send(cl.ctx, key, minute)
+	}
+}
+
+// run sends a batch once it has a credit, again for as long as the answer is
+// a 429, and hands every call its result.
+func (c *Client) run(b *batch) {
+	defer b.cancel()
+	b.linger()
+	for {
+		minute, err := c.acquire(b)
+		// The request goes out with the calls that have joined by now; a
+		// call that comes later starts the next batch.
+		calls := c.seal(b)
+		if err != nil {
+			c.fail(b, calls, err)
+			return
+		}
+		if len(calls) == 0 {
+			return
+		}
+		status, body, err := c.send(b.ctx, b.target(calls), len(calls), minute)
 		if errors.Is(err, errStaleCredit) {
-			c.log.Debug("twelvedata credit could not be spent any more; acquiring another", "request", key)
+			c.log.Debug("twelvedata credit could not be spent any more; acquiring another", "request", b.label(calls))
 			continue
 		}
 		if err != nil {
-			if cl.ctx.Err() == nil {
-				c.failed.Add(1)
-				c.log.Warn("twelvedata request failed", "request", key, "err", err)
-			}
-			return nil, err
+			c.fail(b, calls, err)
+			return
 		}
-
-		code, message := answerCode(status, body)
-		noData := code == http.StatusNotFound || (code == http.StatusBadRequest && r.badRequestIsNoData)
-		switch {
-		case code == http.StatusOK:
-			if err := r.check(body); err != nil {
-				c.failed.Add(1)
-				err = fmt.Errorf("twelvedata: request %s: unreadable answer: %w", key, err)
-				c.log.Warn("twelvedata request failed", "request", key, "err", err)
-				return nil, err
-			}
-			c.store(cl.ctx, key, body, code, r.expires)
-			return body, nil
-		case code == http.StatusTooManyRequests:
-			// Another try in this minute would be refused too: wait for the next.
-			c.rateLimited.Add(1)
-			c.log.Warn("twelvedata credits used up; waiting for the next minute", "request", key)
-		case noData:
-			c.noData.Add(1)
-			c.log.Debug("twelvedata has no such data", "request", key, "code", code)
-			c.store(cl.ctx, key, body, code, r.expires)
-			return nil, ErrNoData
-		default:
-			c.failed.Add(1)
-			apiErr := &APIError{Code: code, Message: c.clean(message)}
-			c.log.Warn("twelvedata request failed", "request", key, "code", code, "message", apiErr.Message)
-			return nil, fmt.Errorf("twelvedata: request %s: %w", key, apiErr)
+		if c.deliver(b, calls, status, body) {
+			return
 		}
 	}
 }
 
-// acquire waits for a credit at the call's class and returns the minute it
-// belongs to. A caller of a higher class joining meanwhile moves the wait up
-// to its class, so a user's backtest never queues behind its own prefetch.
-func (c *Client) acquire(cl *call) (time.Time, error) {
+// linger gives callers that arrive together the time to share a new batch.
+func (b *batch) linger() {
+	timer := time.NewTimer(batchLinger)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-b.full:
+	case <-b.ctx.Done():
+	}
+}
+
+// target is the request for calls: the batch's parameters with every call's
+// symbol. For a single call it is that call's own key.
+func (b *batch) target(calls []*call) string {
+	symbols := make([]string, len(calls))
+	for i, cl := range calls {
+		symbols[i] = cl.r.symbol
+	}
+	q := maps.Clone(b.shared)
+	q.Set("symbol", strings.Join(symbols, ","))
+	return b.endpoint + "?" + q.Encode()
+}
+
+// label names the request for calls in a log line, without listing a
+// hundred symbols.
+func (b *batch) label(calls []*call) string {
+	if len(calls) == 1 {
+		return calls[0].key
+	}
+	return fmt.Sprintf("%s (%d symbols)", b.key, len(calls))
+}
+
+// seal closes the batch to further calls and returns the calls somebody
+// still waits for.
+func (c *Client) seal(b *batch) []*call {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.open[b.key] == b {
+		delete(c.open, b.key)
+	}
+	return slices.Clone(b.calls)
+}
+
+// acquire waits for the one credit a batch costs, at the batch's class, and
+// returns the minute it belongs to. A caller of a higher class joining
+// meanwhile moves the wait up to its class.
+func (c *Client) acquire(b *batch) (time.Time, error) {
 	for {
 		c.mu.Lock()
-		class := cl.class
-		ctx, cancel := context.WithCancel(cl.ctx)
-		cl.reprioritize = cancel
+		class := b.class
+		ctx, cancel := context.WithCancel(b.ctx)
+		b.reprioritize = cancel
 		c.mu.Unlock()
 
 		minute, err := c.limiter.Acquire(ctx, class)
 
 		c.mu.Lock()
-		cl.reprioritize = nil
-		raised := cl.class != class
+		b.reprioritize = nil
+		raised := b.class != class
 		c.mu.Unlock()
 		cancel()
 
 		if err == nil {
 			return minute, nil
 		}
-		if !raised || cl.ctx.Err() != nil {
+		if !raised || b.ctx.Err() != nil {
 			return time.Time{}, err
 		}
 	}
 }
 
-// send makes one HTTP request with a credit granted in minute.
-func (c *Client) send(ctx context.Context, key string, minute time.Time) (int, []byte, error) {
+// deliver hands the calls of a batch what the API answered. It reports false
+// when the answer is a 429: the same batch is then sent again.
+func (c *Client) deliver(b *batch, calls []*call, status int, body []byte) bool {
+	code, message := answerCode(status, body)
+	switch {
+	case code == http.StatusTooManyRequests:
+		// Another try in this minute would be refused too: wait for the next.
+		c.rateLimited.Add(1)
+		c.log.Warn("twelvedata credits used up; waiting for the next minute", "request", b.label(calls))
+		return false
+	case len(calls) == 1:
+		c.conclude(b.ctx, calls[0], code, message, body)
+	case code == http.StatusOK:
+		c.split(b, calls, body)
+	case code == http.StatusNotFound:
+		// A 404 for the whole request does not say that none of its symbols
+		// exists: an unknown symbol is reported in its own entry, and the
+		// request as a whole gets a 404 when the API does not take it the way
+		// it was put (an endpoint that does not batch answers two symbols
+		// so). Only asking for each symbol on its own tells them apart, and
+		// that costs a credit each.
+		c.log.Warn("twelvedata refused a batch as a whole; asking for each symbol on its own", "request", b.label(calls))
+		c.sendAlone(b, calls)
+	default:
+		c.fail(b, calls, &APIError{Code: code, Message: c.clean(message)})
+	}
+	return true
+}
+
+// split hands each call its symbol's entry of a multi-symbol answer: an
+// object keyed by symbol whose values are what a request for that symbol
+// alone would have been answered.
+func (c *Client) split(b *batch, calls []*call, body []byte) {
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
+		c.fail(b, calls, fmt.Errorf("unreadable answer: %w", err))
+		return
+	}
+	folded := make(map[string]json.RawMessage, len(entries))
+	for symbol, entry := range entries {
+		folded[strings.ToLower(symbol)] = entry
+	}
+
+	var missing []*call
+	for _, cl := range calls {
+		entry, ok := entries[cl.r.symbol]
+		if !ok {
+			entry, ok = folded[strings.ToLower(cl.r.symbol)]
+		}
+		// An entry that is not an object says nothing about its symbol.
+		if !ok || len(entry) == 0 || entry[0] != '{' {
+			missing = append(missing, cl)
+			continue
+		}
+		code, message := answerCode(http.StatusOK, entry)
+		if code == http.StatusTooManyRequests {
+			// Asked for alone, the symbol waits for the next minute like
+			// any request that is answered 429.
+			missing = append(missing, cl)
+			continue
+		}
+		c.conclude(b.ctx, cl, code, message, entry)
+	}
+	if len(missing) > 0 {
+		c.log.Warn("twelvedata left symbols out of a batch's answer; asking for each on its own",
+			"request", b.label(calls), "missing", len(missing))
+		c.sendAlone(b, missing)
+	}
+}
+
+// conclude ends a call with the API's answer for its symbol, which reads the
+// same whether the symbol was asked for alone or was one entry of a batch.
+func (c *Client) conclude(ctx context.Context, cl *call, code int, message string, body []byte) {
+	noData := code == http.StatusNotFound || (code == http.StatusBadRequest && cl.r.badRequestIsNoData)
+	switch {
+	case code == http.StatusOK:
+		if err := cl.r.check(body); err != nil {
+			c.failed.Add(1)
+			err = fmt.Errorf("twelvedata: request %s: unreadable answer: %w", cl.key, err)
+			c.log.Warn("twelvedata request failed", "request", cl.key, "err", err)
+			c.finish(cl, nil, err)
+			return
+		}
+		c.store(ctx, cl.key, body, code, cl.r.expires)
+		c.finish(cl, body, nil)
+	case noData:
+		c.noData.Add(1)
+		c.log.Debug("twelvedata has no such data", "request", cl.key, "code", code)
+		c.store(ctx, cl.key, body, code, cl.r.expires)
+		c.finish(cl, nil, ErrNoData)
+	default:
+		c.failed.Add(1)
+		apiErr := &APIError{Code: code, Message: c.clean(message)}
+		c.log.Warn("twelvedata request failed", "request", cl.key, "code", code, "message", apiErr.Message)
+		c.finish(cl, nil, fmt.Errorf("twelvedata: request %s: %w", cl.key, apiErr))
+	}
+}
+
+// sendAlone asks again for each of calls in a request of its own. Such a
+// request is answered for its one symbol, so no call is asked for alone twice.
+func (c *Client) sendAlone(b *batch, calls []*call) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, cl := range calls {
+		// A call nobody waits for any more is not worth a credit.
+		if cl.batch == b {
+			c.enlist(b.ctx, cl, 1)
+		}
+	}
+}
+
+// fail ends every call of a request that failed as a whole.
+func (c *Client) fail(b *batch, calls []*call, reason error) {
+	// A batch that stopped because nobody waits for it has not failed.
+	if b.ctx.Err() == nil {
+		c.failed.Add(int64(len(calls)))
+		c.log.Warn("twelvedata request failed", "request", b.label(calls), "err", reason)
+	}
+	for _, cl := range calls {
+		c.finish(cl, nil, fmt.Errorf("twelvedata: request %s: %w", cl.key, reason))
+	}
+}
+
+// finish hands a call's result to its callers.
+func (c *Client) finish(cl *call, body []byte, err error) {
+	c.mu.Lock()
+	if c.calls[cl.key] == cl {
+		delete(c.calls, cl.key)
+	}
+	cl.batch = nil
+	c.mu.Unlock()
+	cl.body, cl.err = body, err
+	close(cl.done)
+}
+
+// send makes one HTTP request for symbols symbols with a credit granted in
+// minute.
+func (c *Client) send(ctx context.Context, target string, symbols int, minute time.Time) (int, []byte, error) {
 	select {
 	case c.slots <- struct{}{}:
 	case <-ctx.Done():
@@ -465,22 +729,26 @@ func (c *Client) send(ctx context.Context, key string, minute time.Time) (int, [
 		return 0, nil, errStaleCredit
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+key, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+target, nil)
 	if err != nil {
-		return 0, nil, fmt.Errorf("twelvedata: request %s: %w", key, err)
+		return 0, nil, cause(err)
 	}
 	// The key goes in a header so it never appears in a URL, a log line or an error.
 	req.Header.Set("Authorization", "apikey "+c.apiKey)
 	c.requests.Add(1)
+	if symbols > 1 {
+		c.batches.Add(1)
+		c.batchedSymbols.Add(int64(symbols))
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, requestError(key, err)
+		return 0, nil, cause(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	c.observe(resp.Header, minute)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		return 0, nil, requestError(key, err)
+		return 0, nil, cause(err)
 	}
 	// Said here, while this request still holds its connection: the calls
 	// waiting for one must find the limiter stopped when they get it.
@@ -530,14 +798,14 @@ func (c *Client) clean(message string) string {
 	return message
 }
 
-// requestError reports a failed exchange. The URL the HTTP client would
-// repeat is the key already named, so only the cause is kept.
-func requestError(key string, err error) error {
+// cause is why an exchange failed. The URL the HTTP client would repeat is
+// named by whoever reports the failure, so only the cause is kept.
+func cause(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		err = urlErr.Err
+		return urlErr.Err
 	}
-	return fmt.Errorf("twelvedata: request %s: %w", key, err)
+	return err
 }
 
 // answerCode is the code an answer means. The body's code wins over the
@@ -563,6 +831,17 @@ func answerCode(status int, body []byte) (int, string) {
 		return 0, e.Message
 	}
 	return status, e.Message
+}
+
+// batchLimit is the number of symbols that may share a request for
+// outputsize rows each.
+func batchLimit(symbol string, outputsize int) int {
+	// A name with a comma would be read as two symbols and an empty one as
+	// none, so the answer would not be keyed the way a batch expects.
+	if symbol == "" || strings.Contains(symbol, ",") || outputsize <= 0 {
+		return 1
+	}
+	return max(1, min(maxBatchSymbols, maxBatchRows/outputsize))
 }
 
 // seriesParams are the parameters every series request has. Intraday rows

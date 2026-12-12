@@ -1,10 +1,12 @@
 package tdtest
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,10 +36,17 @@ type Request struct {
 }
 
 // REST is a fake Twelve Data REST API. Like the real one it counts credits
-// per clock minute, reports them in the Api-Credits-Used and
-// Api-Credits-Left headers and answers 429 once a minute is over the limit.
-// Paths it has no answer for get the real API's plain-text 404. Its methods
-// may be called from any goroutine.
+// per clock minute, one for each request however many symbols it names,
+// reports them in the Api-Credits-Used and Api-Credits-Left headers and
+// answers 429 once a minute is over the limit. Paths it has no answer for get
+// the real API's plain-text 404.
+//
+// A request for several symbols ("symbol=A,B") is answered like the real
+// one: with an object keyed by symbol, each value being the answer set for
+// that symbol alone. A symbol without an answer gets the API's 404 entry,
+// and an answer that is an error becomes that symbol's error entry, so
+// whoever asks sees the same per symbol whether its requests were sent
+// together or one by one. Its methods may be called from any goroutine.
 type REST struct {
 	http *httptest.Server
 	now  func() time.Time
@@ -118,13 +127,19 @@ func (s *REST) serve(w http.ResponseWriter, r *http.Request) {
 	})
 	s.minutes[minute]++
 	used := s.minutes[minute]
-	var a Answer
-	switch answer, ok := s.lookup(r.URL.Path, r.URL.Query().Get("symbol")); {
+	var (
+		a     Answer
+		gates []<-chan struct{}
+	)
+	symbol := r.URL.Query().Get("symbol")
+	switch answer, ok := s.lookup(r.URL.Path, symbol); {
 	case len(s.queue) > 0:
 		a = s.queue[0]
 		s.queue = s.queue[1:]
 	case used > RESTCreditLimit:
 		a = Answer{Status: http.StatusTooManyRequests, Body: Exhausted429}
+	case strings.Contains(symbol, ","):
+		a, gates = s.batch(r.URL.Path, strings.Split(symbol, ","))
 	case ok:
 		a = answer
 	default:
@@ -133,8 +148,11 @@ func (s *REST) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if a.Gate != nil {
+		gates = append(gates, a.Gate)
+	}
+	for _, gate := range gates {
 		select {
-		case <-a.Gate:
+		case <-gate:
 		case <-r.Context().Done():
 			return
 		}
@@ -153,6 +171,70 @@ func (s *REST) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(a.Body))
+}
+
+// batch builds the answer to a request for several symbols, and returns the
+// gates of the answers it is made of: the reply waits for all of them. s.mu
+// must be held.
+func (s *REST) batch(path string, symbols []string) (Answer, []<-chan struct{}) {
+	if !s.serves(path) {
+		return Answer{Status: http.StatusNotFound, Body: "404 page not found"}, nil
+	}
+	var (
+		body  strings.Builder
+		gates []<-chan struct{}
+	)
+	body.WriteByte('{')
+	for i, symbol := range symbols {
+		a, ok := s.lookup(path, symbol)
+		if a.Gate != nil {
+			gates = append(gates, a.Gate)
+		}
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		body.Write(jsonOf(symbol))
+		body.WriteByte(':')
+		switch {
+		case !ok:
+			body.Write(errorEntry(http.StatusNotFound,
+				"**symbol** not found: "+symbol+". Please specify it correctly according to API Documentation."))
+		case json.Valid([]byte(a.Body)) && strings.HasPrefix(a.Body, "{"):
+			// The API reports an entry's error in the entry's own code, which
+			// a canned error answer already carries.
+			body.WriteString(a.Body)
+		case a.Status >= http.StatusBadRequest:
+			body.Write(errorEntry(a.Status, a.Body))
+		default:
+			body.Write(jsonOf(a.Body))
+		}
+	}
+	body.WriteByte('}')
+	return Answer{Body: body.String()}, gates
+}
+
+// serves reports whether any answer is set for path. A path without one is
+// an endpoint the API does not have, which it says for the request as a
+// whole and not per symbol. s.mu must be held.
+func (s *REST) serves(path string) bool {
+	for key := range s.answers {
+		if strings.HasPrefix(key, path+"?") {
+			return true
+		}
+	}
+	return false
+}
+
+// errorEntry is one symbol's error inside a multi-symbol answer.
+func errorEntry(code int, message string) []byte {
+	return jsonOf(map[string]any{"code": code, "message": message, "status": "error"})
+}
+
+// jsonOf encodes v, which is a string or a map of strings and numbers and so
+// cannot fail.
+func jsonOf(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // lookup finds the answer set for path and symbol. s.mu must be held.

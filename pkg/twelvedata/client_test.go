@@ -644,7 +644,9 @@ func TestClientSendsNothingIntoAnExhaustedMinute(t *testing.T) {
 	results := make(chan error, calls)
 	for i := range calls {
 		go func() {
-			_, err := f.client.TimeSeries(ctx, Interactive, fmt.Sprintf("S%02d", i), "1day", 60)
+			// Every call asks for a different length, so that no two can
+			// share a request and each needs a credit and a connection.
+			_, err := f.client.TimeSeries(ctx, Interactive, fmt.Sprintf("S%02d", i), "1day", 60+i)
 			results <- err
 		}()
 	}
@@ -725,13 +727,13 @@ func TestClientWaitsOutA429(t *testing.T) {
 			eventually(t, "another call waits too", func() bool { return totalWaiting(f.limiter) == 2 })
 
 			for _, at := range []time.Time{minute0.Add(time.Minute), resume.Add(-time.Millisecond)} {
-				f.clock.Set(at)
+				f.setClock(at)
 				settle()
 				if n := f.requests(); n != 1 {
 					t.Fatalf("at %v: %d requests, want none after the 429", at.Format(time.TimeOnly), n)
 				}
 			}
-			f.clock.Set(resume)
+			f.setClock(resume)
 			for range 2 {
 				if err := <-results; err != nil {
 					t.Errorf("call after the pause: %v", err)
@@ -825,7 +827,7 @@ func TestClientMergedCallTakesTheHighestClass(t *testing.T) {
 		w := f.limiter.Stats().Waiting
 		return w[Interactive] == 1 && w[Background] == 0
 	})
-	f.clock.Advance(time.Minute)
+	f.setClock(f.clock.Now().Add(time.Minute))
 	for range 2 {
 		if err := <-results; err != nil {
 			t.Errorf("call: %v", err)
@@ -836,49 +838,75 @@ func TestClientMergedCallTakesTheHighestClass(t *testing.T) {
 	}
 }
 
-// TestClientLoadStaysWithinBudget asks for 3,000 distinct symbols at once
-// with 600 credits a minute: no fake minute may see more than 600 requests,
-// and everything is served within five minutes.
+// TestClientLoadStaysWithinBudget asks for 3,000 distinct symbols at once.
+// They fit into 30 requests of 100 symbols: with 600 credits a minute all of
+// them go out in the first minute in which credits are granted, and with 10
+// credits a minute they take three, none of which may see more than 10.
 func TestClientLoadStaysWithinBudget(t *testing.T) {
 	const (
-		symbols   = 3000
-		perMinute = 600
+		symbols  = 3000
+		requests = symbols / maxBatchSymbols
 	)
-	f := newClientFixture(t, perMinute, nil)
-	f.api.Set("/time_series", "", tdtest.Answer{Body: readTestdata(t, "ts_btc.json")})
+	for _, tt := range []struct {
+		perMinute   int
+		wantMinutes int
+	}{
+		{perMinute: 600, wantMinutes: 1},
+		{perMinute: 10, wantMinutes: 3},
+	} {
+		t.Run(fmt.Sprintf("%d credits a minute", tt.perMinute), func(t *testing.T) {
+			f := newClientFixture(t, tt.perMinute, nil)
+			f.api.Set("/time_series", "", tdtest.Answer{Body: readTestdata(t, "ts_btc.json")})
+			release := f.holdCredits()
 
-	var done, failed atomic.Int64
-	for i := range symbols {
-		go func() {
-			if _, err := f.client.TimeSeries(context.Background(), Class(i%numClasses), fmt.Sprintf("S%04d", i), "1day", 4); err != nil {
-				failed.Add(1)
+			var done, failed atomic.Int64
+			for i := range symbols {
+				go func() {
+					if _, err := f.client.TimeSeries(context.Background(), Class(i%numClasses), fmt.Sprintf("S%04d", i), "1day", 4); err != nil {
+						failed.Add(1)
+					}
+					done.Add(1)
+				}()
 			}
-			done.Add(1)
-		}()
-	}
-	quiet := func() bool { return int(done.Load())+totalWaiting(f.limiter) == symbols }
-	minutes := 0
-	for {
-		eventually(t, "every call is answered or waiting for a credit", quiet)
-		if done.Load() == symbols {
-			break
-		}
-		if minutes == 5 {
-			t.Fatalf("%d calls still open after 5 fake minutes", symbols-done.Load())
-		}
-		f.clock.Advance(time.Minute)
-		minutes++
-	}
+			eventually(t, "every call has joined a batch", func() bool {
+				return f.inFlight() == symbols && totalWaiting(f.limiter) == requests
+			})
+			release()
 
-	if n := failed.Load(); n != 0 {
-		t.Errorf("%d calls failed", n)
-	}
-	if n := f.requests(); n != symbols {
-		t.Errorf("%d requests, want %d", n, symbols)
-	}
-	for minute, n := range f.api.PerMinute() {
-		if n > perMinute {
-			t.Errorf("minute %v saw %d requests, budget %d", minute.Format(time.TimeOnly), n, perMinute)
-		}
+			// Every batch is full, so the calls still open are a hundred for
+			// each batch that waits for a credit.
+			quiet := func() bool {
+				return int(done.Load())+maxBatchSymbols*totalWaiting(f.limiter) == symbols
+			}
+			for minutes := 1; ; minutes++ {
+				eventually(t, "every call is answered or waiting for a credit", quiet)
+				if done.Load() == symbols {
+					break
+				}
+				if minutes == tt.wantMinutes {
+					t.Fatalf("%d calls still open after %d fake minutes", symbols-done.Load(), minutes)
+				}
+				f.clock.Advance(time.Minute)
+			}
+
+			if n := failed.Load(); n != 0 {
+				t.Errorf("%d calls failed", n)
+			}
+			if n := f.requests(); n != requests {
+				t.Errorf("%d requests, want %d", n, requests)
+			}
+			perMinute := f.api.PerMinute()
+			if len(perMinute) != tt.wantMinutes {
+				t.Errorf("requests in %d fake minutes, want %d", len(perMinute), tt.wantMinutes)
+			}
+			for minute, n := range perMinute {
+				if n > tt.perMinute {
+					t.Errorf("minute %v saw %d requests, budget %d", minute.Format(time.TimeOnly), n, tt.perMinute)
+				}
+			}
+			if s := f.client.Stats(); s.Batches != requests || s.BatchedSymbols != symbols {
+				t.Errorf("stats = %+v, want %d batches carrying %d symbols", s, requests, symbols)
+			}
+		})
 	}
 }
