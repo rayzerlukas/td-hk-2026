@@ -126,8 +126,21 @@ For each symbol the engine keeps:
 
 A live symbol has state while at least one stream rule names it, and a candle
 series for each interval its rules use. An `EVAL:` symbol has state from its first
-tick, with series for `1min`, `5min` and `1h` whether or not a rule uses them yet,
+tick, with series for every stream interval whether or not a rule uses them yet,
 because nothing but the ticks themselves can rebuild its history later.
+
+A tick has two times. The **moment of the price** is what an alert's
+`triggered_at` is and what the order of a symbol's ticks is checked on. The
+**candle minute** decides which candle the price goes into. For an eval tick the
+two are the same timestamp. The WebSocket stamps a price event with the minute it
+belongs to, so for a live tick the moment of the price is the arrival of the
+event and the candle minute is the event's timestamp. A live event for a minute
+older than the latest one its symbol has seen is not a price but a **correction**:
+the price and its previous value stay, and the event becomes the close of the
+closed candles it falls into, unless a price of a later minute already closed
+them. The indicators on a corrected candle are rebuilt, and the rules that read
+them are evaluated as on a tick on which the indicators moved and the price did
+not.
 
 Processing one tick:
 
@@ -143,8 +156,8 @@ Processing one tick:
    from symbol to bindings.
 4. If a rule's condition is true and its fire bit is clear, it **fires**: the bit
    is set, the counter increments and an alert is recorded with `triggered_at`
-   equal to the tick time. If the condition is false and the bit is set, the bit
-   is cleared, which re-arms the rule. Nothing else is written.
+   equal to the moment of the tick's price. If the condition is false and the bit
+   is set, the bit is cleared, which re-arms the rule. Nothing else is written.
 
 **Indicators on the stream** (`pkg/indicator`) are `sma`, `ema`, `rsi`, `macd`,
 `bbands` and `roc`, each computed incrementally in O(1) per closed candle from
@@ -154,12 +167,18 @@ constructor; a new stream indicator is one file.
 
 **Warm-up.** When a rule first needs an indicator on a live symbol, that series is
 marked not ready and the warm-up worker fetches the symbol's recent closed candles
-from `/time_series` (in UTC, at least ten times the longest period in use, 500 at
-minimum). The engine receives them as a message, merges them into the ring
-(dropping the still-open candle), replays the ring through the indicators and
-marks the series ready. The same replay creates any further indicator on a series
-that is already warm, without another API call. After a WebSocket reconnect the
-live series are warmed again, because candles may have closed during the gap.
+from `/time_series` (in UTC, ten times the longest warm-up in use, 500 at minimum
+and 5000, one call's worth, at most), dropping the candle that is still open. It
+asks only once the API is sure to serve the candle that closed last before the
+series began: the API publishes a candle up to a minute after its close, and an
+earlier answer would leave a hole of one candle between the API's history and the
+engine's own candles. The engine receives them as a message, puts them under the
+candles it closed itself (where both have a candle the API's close counts),
+replays the ring through the indicators and marks the series ready. The same
+replay creates any further indicator on a series that is already warm, without
+another API call, unless it needs a longer ring than the series has. Every time
+the WebSocket is connected, the live series are warmed again, because candles may
+have closed while it was not.
 
 **`EVAL:` symbols** go through exactly this pipeline. They differ only in policy:
 they are never subscribed on the WebSocket, never warmed up from the API, and
@@ -183,8 +202,8 @@ collecting a write set, and commits that write set in **one transaction**:
 - rules created or deleted in this batch;
 - new alert rows;
 - changed fire bits, counters and first-evaluation flags (keyed by rule and symbol);
-- for `EVAL:` symbols: the last tick, the open candles, and every closed candle,
-  appended.
+- for `EVAL:` symbols: the last tick, from which the candles being built follow,
+  and every closed candle.
 
 Only then are replies sent and the next messages read. There is no moment at which
 an alert exists without its fire bit or a fire bit without its alert, and a rule
@@ -332,7 +351,7 @@ batches. No endpoint requires authentication.
 | `POST /eval/ticks` | feed ticks for `EVAL:` symbols |
 | `GET /openapi.json` | OpenAPI 3.1 description of all of the above and the rule schema |
 | `GET /meta` | registered operands, operators, intervals and indicators |
-| `GET /healthz`, `GET /status` | liveness; state of the price stream, its subscriptions and the credit limiter |
+| `GET /healthz`, `GET /status` | liveness; state of the price stream, its subscriptions, the credit limiter and the candle series |
 | `GET /` | the UI |
 
 Every error is `{"error": "..."}` with a message that says what to fix. Times are
