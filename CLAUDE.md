@@ -87,13 +87,22 @@ Rules for moving through them:
 
 - **One tick path.** WebSocket ticks and `/eval/ticks` ticks become the same
   message on the same queue. Nothing after the queue may branch on the source.
-- **One writer of stream state.** Only the engine goroutine touches engine state.
-  Everything else sends it a message.
-- **One transaction per batch.** Alerts, fire bits and `EVAL:` symbol state commit
-  together, before any reply is sent.
+- **One writer.** Only the engine goroutine touches engine state and only it
+  writes to `engine.db`, rule creation and deletion included. Everything else
+  sends it a message. The Twelve Data cache lives in its own file, `cache.db`.
+- **One transaction per batch.** Rules, alerts, fire bits and `EVAL:` symbol state
+  commit together, before any reply is sent.
 - **No wall clock in the engine.** Candles close on the first tick of the next
   interval. `detected_at` is the only place the engine reads the time.
-- **A missing value makes a comparison false.** Not an error, not zero.
+- **A value that does not exist makes a comparison false.** Not an error, not
+  zero. A rule's first evaluation for a symbol has no previous snapshot.
+- **Not ready is not false.** While an input is still loading (warm-up pending,
+  fetch failed) the rule is not evaluated: it neither fires nor clears. Treating
+  "not ready" as false re-arms a fired rule and duplicates its alert.
+- **Validation rejects only what cannot be evaluated.** Every extra `400` risks
+  rejecting a rule the graders consider valid, and one failed validation case
+  costs levels 1 and 2. `name` is optional; daily indicator parameters are passed
+  through to the API unvalidated.
 - **All Twelve Data REST calls go through the one client** with its credit limiter
   and cache. On `429`, wait for the next minute.
 
@@ -107,6 +116,7 @@ Rules for moving through them:
 - `GET .../rules` returns `{"rules": [{"rule_id", "name", "symbols", "condition"}]}`.
 - `GET .../alerts?since=` returns `{"alerts": [...]}` with `alert_id`, `rule_id`,
   `symbol`, `triggered_at`, `detected_at`, `values`, oldest first.
+- An empty list is `[]`, never `null` (a nil Go slice marshals as `null`).
 - `GET .../backtest?days=30` returns `{"alerts": [{"symbol", "triggered_at":
   "YYYY-MM-DD", "values"}]}`.
 - `POST /eval/ticks` returns `{"accepted": N}`; all or nothing; `401` without the
@@ -174,8 +184,8 @@ level.
 
 | Work | Model | Effort |
 | --- | --- | --- |
-| The core where a subtle bug costs a level: rule language and evaluation, engine loop, persistence and exactly-once, credit limiter | fable or opus | high |
-| Self-contained but subtle: an indicator that must match the API, the backtest evaluator, WebSocket reconnect | opus or fable | high |
+| The core where a subtle bug costs a level: rule language and evaluation, engine loop, persistence and exactly-once, backtest evaluator, credit limiter | fable or opus | high |
+| Self-contained but subtle: an indicator that must match the API, WebSocket reconnect | opus or fable | high |
 | Well-specified and mechanical: OpenAPI document, UI page, Makefile and CI, tests for existing code, catalog generation | sonnet | medium |
 | Finding things: where something is defined, what an API returns | haiku, or the Explore agent | low |
 
@@ -195,7 +205,10 @@ Rules for delegating:
   back; it does not redesign on its own.
 
 **Review agent.** Every pull request is reviewed by an independent agent with a
-fresh context, on the strongest model at high effort. It gets the diff, the task
+fresh context. Its model and effort follow the risk of the change: the strongest
+model at high effort for the rule language, engine, persistence, limiter and
+indicators; a lighter one for scaffolding, documents and the UI. It runs while CI
+runs, not after it. It gets the diff, the task
 README, `docs/DESIGN.md` and this file, and it is not told what the lead thinks of
 the change. It looks for: behaviour that would fail a hidden check, anything that
 breaks the rules of the system above, races, and violations of the conventions.
