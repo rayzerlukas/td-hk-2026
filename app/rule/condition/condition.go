@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -139,15 +138,9 @@ func (p *parser) node(v any, at *path) (node, error) {
 	if !ok {
 		return nil, errorf(at, "must be an object with %s", nodeForms)
 	}
-	// Sorted so that the same rule always gets the same error.
-	for _, key := range slices.Sorted(maps.Keys(obj)) {
-		switch key {
-		case "all", "any", "left", "op", "right":
-		default:
-			return nil, errorf(at, "unknown key %q; a condition is an object with %s", key, nodeForms)
-		}
-	}
-
+	// Keys other than the five the language knows are ignored: a note or an id
+	// next to a comparison does not stop it from being evaluated. A misspelled
+	// key still surfaces, as the missing key it leaves behind.
 	group := firstKey(obj, "all", "any")
 	compared := firstKey(obj, "left", "op", "right")
 	_, hasAny := obj["any"]
@@ -168,7 +161,7 @@ func (p *parser) node(v any, at *path) (node, error) {
 	case compared != "":
 		return p.comparison(obj, at)
 	default:
-		return nil, errorf(at, "empty condition; expected %s", nodeForms)
+		return nil, errorf(at, "needs %s", nodeForms)
 	}
 }
 

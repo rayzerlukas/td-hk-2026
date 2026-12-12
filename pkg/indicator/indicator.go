@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -78,7 +79,8 @@ func Names() []string {
 
 // Resolve validates the parameters given for a stream indicator and fills in
 // defaults. given holds the rule's parameters as decoded JSON values (float64,
-// string, bool). It returns the full parameter set in definition order, so two
+// string, bool); a numeric parameter may also be a string holding the number.
+// It returns the full parameter set in definition order, so two
 // rules that mean the same indicator resolve to the same parameters whether
 // or not they spell out a default.
 func (d Definition) Resolve(given map[string]any) (Params, error) {
@@ -105,7 +107,7 @@ func (d Definition) Resolve(given map[string]any) (Params, error) {
 	for i, p := range d.Params {
 		value := p.Default
 		if v, ok := given[p.Name]; ok {
-			n, isNumber := v.(float64)
+			n, isNumber := number(v)
 			switch {
 			case !isNumber:
 				return nil, fmt.Errorf("parameter %q must be a number, got %s", p.Name, quote(v))
@@ -119,6 +121,25 @@ func (d Definition) Resolve(given map[string]any) (Params, error) {
 		params[i] = Param{Name: p.Name, Value: value}
 	}
 	return params, nil
+}
+
+// number reads a numeric parameter. A string holding a number counts as that
+// number: the API takes its parameters from a query string, so a rule copied
+// from an API call may well carry "14" for 14.
+func number(v any) (float64, bool) {
+	switch v := v.(type) {
+	case float64:
+		return v, true
+	case string:
+		n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		// ParseFloat also reads "NaN" and "Inf", which no indicator can use.
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
 }
 
 func (d Definition) accepts(name string) bool {

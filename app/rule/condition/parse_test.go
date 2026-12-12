@@ -90,6 +90,22 @@ func TestParseKind(t *testing.T) {
 		{"price object content is ignored",
 			`{"left": {"price": {"note": "last"}}, "op": "gt", "right": {"value": 1}}`,
 			Stream, true},
+		{"price as null", `{"left": {"price": null}, "op": "gt", "right": {"value": 1}}`, Stream, true},
+		{"price as a boolean", `{"left": {"price": true}, "op": "gt", "right": {"value": 1}}`, Stream, true},
+		{"price as a string", `{"left": {"value": 1}, "op": "lt", "right": {"price": "x"}}`, Stream, true},
+		{"price as a number", `{"left": {"price": 0}, "op": "gt", "right": {"value": 1}}`, Stream, true},
+		{"unknown key next to a comparison is ignored",
+			`{"left": {"price": {}}, "op": "gt", "right": {"value": 1}, "note": "x"}`,
+			Stream, true},
+		{"unknown key next to a group is ignored",
+			`{"all": [{"left": {"price": {}}, "op": "gt", "right": {"value": 1}, "weight": 2}], "id": 1}`,
+			Stream, true},
+		{"unknown keys do not change the kind",
+			`{"any": [{"left": {"field": "statistics.valuations_metrics.trailing_pe"}, "op": "lt", "right": {"value": 20}}], "comment": {"all": []}}`,
+			Daily, true},
+		{"stream parameter as a numeric string",
+			`{"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": "14"}}, "op": "lt", "right": {"value": 30}}`,
+			Stream, false},
 		{"stream indicator spelling out the only series",
 			`{"left": {"indicator": {"name": "bbands", "interval": "30min", "series_type": "close", "ma_type": "SMA", "output": "lower_band"}}, "op": "gt", "right": {"price": {}}}`,
 			Stream, false},
@@ -139,10 +155,14 @@ func TestParseErrors(t *testing.T) {
 		{"data after the condition", ok + ` {}`, "condition", "not valid JSON: unexpected data after the JSON value"},
 		{"condition is an array", `[` + ok + `]`, "condition", "must be an object with " + nodeForms},
 		{"condition is null", `null`, "condition", "must be an object with " + nodeForms},
-		{"empty object", `{}`, "condition", "empty condition; expected " + nodeForms},
-		{"unknown key in a node",
-			`{"left": {"price": {}}, "op": "gt", "right": {"value": 1}, "note": "x"}`,
-			"condition", `unknown key "note"; a condition is an object with ` + nodeForms},
+		{"empty object", `{}`, "condition", "needs " + nodeForms},
+		{"only unknown keys", `{"note": "x", "al": [` + ok + `]}`, "condition", "needs " + nodeForms},
+		{"misspelled key leaves its key missing",
+			`{"left": {"price": {}}, "op": "gt", "rigth": {"value": 1}}`,
+			"condition", `missing "right"`},
+		{"unknown key does not excuse mixing a group with a comparison",
+			`{"any": [` + ok + `], "right": {"value": 1}, "note": "x"}`,
+			"condition", `"any" and "right" cannot be in one object; put the comparison inside the "any" array`},
 		{"all together with left",
 			`{"all": [` + ok + `], "left": {"price": {}}}`,
 			"condition", `"all" and "left" cannot be in one object; put the comparison inside the "all" array`},
@@ -178,8 +198,8 @@ func TestParseErrors(t *testing.T) {
 			"condition.right.value", `must be a number, as in {"value": 1.085}`},
 		{"value out of range", `{"left": {"price": {}}, "op": "gt", "right": {"value": 1e999}}`,
 			"condition.right.value", "number 1e999 is out of range"},
-		{"price is not an object", `{"left": {"price": true}, "op": "gt", "right": {"value": 1}}`,
-			"condition.left.price", `must be an object, as in {"price": {}}`},
+		{"a second key next to price is still an error", `{"left": {"price": null, "note": "x"}, "op": "gt", "right": {"value": 1}}`,
+			"condition.left", "an operand has exactly one key, found note, price; supported: " + operands},
 
 		{"field with one segment", `{"left": {"field": "statistics"}, "op": "gt", "right": {"value": 1}}`,
 			"condition.left.field", `"statistics" has no path after the endpoint; ` + fieldForm},
@@ -212,6 +232,8 @@ func TestParseErrors(t *testing.T) {
 			"condition.left.indicator.time_period", "must be a number, string or boolean"},
 		{"stream parameter unknown", `{"left": {"indicator": {"name": "rsi", "interval": "5min", "period": 14}}, "op": "gt", "right": {"value": 1}}`,
 			"condition.left.indicator", `unknown parameter "period" for rsi; supported: series_type, time_period`},
+		{"stream parameter is a string that is not a number", `{"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": "fourteen"}}, "op": "gt", "right": {"value": 1}}`,
+			"condition.left.indicator", `parameter "time_period" must be a number, got "fourteen"`},
 		{"stream parameter not whole", `{"left": {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14.5}}, "op": "gt", "right": {"value": 1}}`,
 			"condition.left.indicator", `parameter "time_period" must be a whole number, got 14.5`},
 		{"stream series other than close", `{"left": {"indicator": {"name": "sma", "interval": "1h", "series_type": "open"}}, "op": "gt", "right": {"value": 1}}`,
@@ -394,6 +416,8 @@ func TestIndicatorRefIdentity(t *testing.T) {
 	same := []string{
 		`{"name": "rsi", "interval": "5min", "time_period": 14}`,
 		`{"name": "rsi", "interval": "5min", "time_period": 14.0}`,
+		`{"name": "rsi", "interval": "5min", "time_period": "14"}`,
+		`{"name": "rsi", "interval": "5min", "time_period": "14.0"}`,
 		`{"name": "rsi", "interval": "5min", "series_type": "close"}`,
 		`{"name": "rsi", "interval": "5min", "output": "rsi"}`,
 	}
@@ -404,6 +428,7 @@ func TestIndicatorRefIdentity(t *testing.T) {
 	}
 	different := []string{
 		`{"name": "rsi", "interval": "5min", "time_period": 10}`,
+		`{"name": "rsi", "interval": "5min", "time_period": "10"}`,
 		`{"name": "rsi", "interval": "1min"}`,
 		`{"name": "rsi", "interval": "1day"}`,
 		`{"name": "sma", "interval": "5min"}`,
@@ -489,5 +514,32 @@ func TestOperandsDeduplicated(t *testing.T) {
 	operands[0] = &Price{}
 	if got := c.Operands()[0].Label(); got != want[0] {
 		t.Errorf("after modifying the returned slice the first operand is %q, want %q", got, want[0])
+	}
+}
+
+// Every way of writing the price operand is the same operand, and an ignored
+// key changes nothing about how the rule evaluates.
+func TestRelaxedFormsEvaluateAlike(t *testing.T) {
+	forms := []string{
+		`{"left": {"price": {}}, "op": "gt", "right": {"value": 1}}`,
+		`{"left": {"price": null}, "op": "gt", "right": {"value": 1}}`,
+		`{"left": {"price": true}, "op": "gt", "right": {"value": 1}}`,
+		`{"left": {"price": "x"}, "op": "gt", "right": {"value": 1}}`,
+		`{"left": {"price": {}}, "op": "gt", "right": {"value": 1}, "note": "x"}`,
+		`{"all": [{"left": {"price": {}}, "op": "gt", "right": {"value": 1}}], "id": 1}`,
+	}
+	for _, raw := range forms {
+		c := mustParse(t, raw)
+		operands := c.Operands()
+		if len(operands) != 1 {
+			t.Errorf("%s: Operands() has %d entries, want 1", raw, len(operands))
+			continue
+		}
+		if _, ok := operands[0].(*Price); !ok {
+			t.Errorf("%s: operand is %T, want *Price", raw, operands[0])
+		}
+		if !c.Eval(nil, snapshot{priceRef: 2}) || c.Eval(nil, snapshot{priceRef: 1}) {
+			t.Errorf("%s: want true at price 2 and false at price 1", raw)
+		}
 	}
 }

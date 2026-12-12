@@ -10,10 +10,9 @@ func init() {
 	registerOperand("price", parsePrice)
 }
 
-func parsePrice(v any, at *path) (Operand, error) {
-	if _, ok := v.(map[string]any); !ok {
-		return nil, errorf(at, `must be an object, as in {"price": {}}`)
-	}
+// parsePrice accepts whatever stands under the key: the price has no
+// parameters, so the value carries no information and none of it can be wrong.
+func parsePrice(any, *path) (Operand, error) {
 	return &Price{}, nil
 }
 
