@@ -327,6 +327,27 @@ func (c *Client) Document(ctx context.Context, class Class, endpoint, symbol str
 	return fetch(ctx, c, class, r, parseDocument)
 }
 
+// PressRelease is one news item of a symbol. The body the API sends with it
+// is large HTML and is not kept.
+type PressRelease struct {
+	ID    string
+	Time  time.Time
+	Title string
+}
+
+// PressReleases returns the latest limit press releases of symbol, oldest
+// first. News is asked for to learn what is new, so the answer is never
+// cached: every call costs a credit.
+func (c *Client) PressReleases(ctx context.Context, class Class, symbol string, limit int) ([]PressRelease, error) {
+	r := request{
+		endpoint:           "/press_releases",
+		params:             url.Values{"symbol": {symbol}, "outputsize": {strconv.Itoa(limit)}},
+		symbol:             symbol,
+		badRequestIsNoData: true,
+	}
+	return fetch(ctx, c, class, r, parsePressReleases)
+}
+
 // Stats is a snapshot for the status endpoint.
 func (c *Client) Stats() ClientStats {
 	return ClientStats{
@@ -957,6 +978,34 @@ func parseDocument(body []byte) (json.RawMessage, error) {
 		return nil, errors.New("not JSON")
 	}
 	return json.RawMessage(bytes.Clone(body)), nil
+}
+
+// parsePressReleases reads the items of a /press_releases answer. An item
+// without an id or a readable time cannot be told from the next one or
+// placed in time, so it is left out.
+func parsePressReleases(body []byte) ([]PressRelease, error) {
+	var doc struct {
+		Items []struct {
+			ID       string `json:"id"`
+			Datetime string `json:"datetime"`
+			Title    string `json:"title"`
+		} `json:"press_releases"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("parse press releases: %w", err)
+	}
+	out := make([]PressRelease, 0, len(doc.Items))
+	for _, item := range doc.Items {
+		at, err := time.Parse(time.RFC3339, item.Datetime)
+		if err != nil || item.ID == "" {
+			continue
+		}
+		out = append(out, PressRelease{ID: item.ID, Time: at.UTC(), Title: item.Title})
+	}
+	// The API sends newest first; sorting rather than reversing also holds
+	// if it ever does not.
+	slices.SortStableFunc(out, func(a, b PressRelease) int { return a.Time.Compare(b.Time) })
+	return out, nil
 }
 
 // rowTime reads a row's datetime, which is a date for daily rows and a date
