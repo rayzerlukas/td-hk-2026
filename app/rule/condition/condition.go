@@ -266,8 +266,9 @@ func (c *Condition) classify() error {
 }
 
 // Eval reports whether the condition holds. prev is nil on a rule's first
-// evaluation for a symbol; then every operand of prev has no value. It does
-// not allocate.
+// evaluation for a symbol; then every operand of prev has no value. prev must
+// be a nil interface then: a typed nil pointer in the interface is not nil and
+// would be dereferenced. It does not allocate.
 func (c *Condition) Eval(prev, cur Snapshot) bool {
 	return c.root.eval(prev, cur)
 }

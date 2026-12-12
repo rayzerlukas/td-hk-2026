@@ -43,6 +43,9 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	r := gin.New()
 	r.Use(httpx.RequestLog(log), httpx.Recovery(log), httpx.BodyLimit(maxBodyBytes))
 	r.HandleMethodNotAllowed = true
+	// Routing on the escaped path keeps an id with an encoded slash (a%2Fb) in
+	// one segment; handlers still receive it unescaped.
+	r.UseRawPath = true
 	r.NoRoute(func(c *gin.Context) {
 		httpx.Error(c, http.StatusNotFound, "no such endpoint: "+c.Request.Method+" "+c.Request.URL.Path)
 	})

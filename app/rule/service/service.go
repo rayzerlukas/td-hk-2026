@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
@@ -97,6 +98,11 @@ type request struct {
 // parseRequest checks the body in the order a reader meets it: the JSON
 // itself, name, symbols, condition. The first problem is the one reported.
 func parseRequest(body []byte) (request, error) {
+	// The JSON decoder would replace invalid bytes with U+FFFD without a word,
+	// and the rule would be stored under a symbol or name nobody sent.
+	if !utf8.Valid(body) {
+		return request{}, invalid("body", "not valid UTF-8")
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
 		var wrongType *json.UnmarshalTypeError

@@ -11,14 +11,16 @@ import (
 // database that already passed an entry will not run it again.
 var migrations = []string{
 	`CREATE TABLE rules (
-		rule_id    TEXT PRIMARY KEY,
+		-- Creation order, assigned by SQLite; created_at can tie. AUTOINCREMENT
+		-- never hands out a number again, so a deleted rule's place is not reused.
+		seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+		rule_id    TEXT NOT NULL UNIQUE,
 		user_id    TEXT NOT NULL,
 		name       TEXT NOT NULL,
-		symbols    TEXT NOT NULL,    -- JSON array of strings
-		condition  TEXT NOT NULL,    -- JSON, exactly as validated
-		created_at INTEGER NOT NULL, -- unix nanoseconds, UTC
-		seq        INTEGER NOT NULL  -- creation order; created_at can tie
-	) WITHOUT ROWID;
+		symbols    TEXT NOT NULL,   -- JSON array of strings
+		condition  TEXT NOT NULL,   -- JSON, exactly as validated
+		created_at INTEGER NOT NULL -- unix nanoseconds, UTC
+	);
 	CREATE INDEX rules_by_user ON rules (user_id, seq);`,
 }
 

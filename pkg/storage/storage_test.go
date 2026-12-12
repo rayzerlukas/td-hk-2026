@@ -31,8 +31,8 @@ func countRules(t *testing.T, db *DB) int {
 }
 
 func insertRule(ctx context.Context, tx *sql.Tx, id string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at, seq)
-		VALUES (?, 'u', 'n', '[]', '{}', 0, 1)`, id)
+	_, err := tx.ExecContext(ctx, `INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at)
+		VALUES (?, 'u', 'n', '[]', '{}', 0)`, id)
 	return err
 }
 
@@ -98,8 +98,8 @@ func TestPragmas(t *testing.T) {
 
 func TestReaderRefusesWrite(t *testing.T) {
 	db := openTest(t, t.TempDir())
-	_, err := db.Reader().Exec(`INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at, seq)
-		VALUES ('r', 'u', 'n', '[]', '{}', 0, 1)`)
+	_, err := db.Reader().Exec(`INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at)
+		VALUES ('r', 'u', 'n', '[]', '{}', 0)`)
 	if err == nil {
 		t.Fatal("write on reader succeeded, want error")
 	}

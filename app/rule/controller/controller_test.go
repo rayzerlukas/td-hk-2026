@@ -19,17 +19,12 @@ import (
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/repository"
 	"github.com/rayzerlukas/td-hk-2026/app/rule/service"
-	"github.com/rayzerlukas/td-hk-2026/pkg/httpx"
 	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
 )
-
-// testBodyLimit is small so that the 413 test does not need a large body.
-const testBodyLimit = 4096
 
 func newRouter(svc *service.Service, logTo io.Writer) http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(httpx.BodyLimit(testBodyLimit))
 	New(svc, slog.New(slog.NewTextHandler(logTo, nil))).Register(r)
 	return r
 }
@@ -82,7 +77,8 @@ func wantBody(t *testing.T, w *httptest.ResponseRecorder, status int, body strin
 	if w.Code != status {
 		t.Errorf("status = %d, want %d", w.Code, status)
 	}
-	if got := w.Body.String(); got != body {
+	// Error bodies end in a newline, which is not part of the JSON.
+	if got := strings.TrimSpace(w.Body.String()); got != body {
 		t.Errorf("body = %s, want %s", got, body)
 	}
 }
@@ -169,6 +165,10 @@ func TestCreateRejected(t *testing.T) {
 			`{"error":"condition.op: unknown operator \"between\"; supported: crosses_above, crosses_below, gt, gte, lt, lte"}`},
 		{"V04 missing right side", `{"name": "no right", "symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt"}}`,
 			`{"error":"condition: missing \"right\""}`},
+		{"the reason is not HTML-escaped", `{"symbols": ["AAPL"], "condition": {"left": {"field": "statistics"}, "op": "gt", "right": {"value": 1}}}`,
+			`{"error":"condition.left.field: \"statistics\" has no path after the endpoint; expected <endpoint>.<path>, e.g. \"statistics.valuations_metrics.trailing_pe\""}`},
+		{"invalid UTF-8", "{\"name\": \"caf\xe9\", \"symbols\": [\"EUR/USD\"], \"condition\": {\"left\": {\"price\": {}}, \"op\": \"gt\", \"right\": {\"value\": 1}}}",
+			`{"error":"body: not valid UTF-8"}`},
 	}
 	api := newAPI(t)
 	for _, tt := range tests {
@@ -180,12 +180,23 @@ func TestCreateRejected(t *testing.T) {
 	wantBody(t, do(t, api, http.MethodGet, "/users/trader/rules", ""), http.StatusOK, `{"rules":[]}`)
 }
 
-func TestCreateBodyTooLarge(t *testing.T) {
+// A rule body has its own limit, whatever the limit of the server as a whole.
+func TestCreateBodyLimit(t *testing.T) {
+	// ruleOfSize returns a valid rule whose body is exactly size bytes long.
+	ruleOfSize := func(size int) string {
+		const head, tail = `{"name": "`, `", "symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1}}}`
+		return head + strings.Repeat("x", size-len(head)-len(tail)) + tail
+	}
 	api := newAPI(t)
-	body := `{"name": "` + strings.Repeat("x", testBodyLimit) + `", "symbols": ["EUR/USD"], "condition": {"left": {"price": {}}, "op": "gt", "right": {"value": 1}}}`
-	wantBody(t, do(t, api, http.MethodPost, "/users/trader/rules", body), http.StatusRequestEntityTooLarge,
+
+	atLimit := do(t, api, http.MethodPost, "/users/trader/rules", ruleOfSize(maxRuleBytes))
+	if atLimit.Code != http.StatusCreated {
+		t.Fatalf("body of exactly %d bytes: status = %d, body = %s, want 201", maxRuleBytes, atLimit.Code, atLimit.Body)
+	}
+
+	wantBody(t, do(t, api, http.MethodPost, "/users/other/rules", ruleOfSize(maxRuleBytes+1)), http.StatusRequestEntityTooLarge,
 		`{"error":"request body too large"}`)
-	wantBody(t, do(t, api, http.MethodGet, "/users/trader/rules", ""), http.StatusOK, `{"rules":[]}`)
+	wantBody(t, do(t, api, http.MethodGet, "/users/other/rules", ""), http.StatusOK, `{"rules":[]}`)
 }
 
 // A body that cannot be read (the client went away) is the client's problem,

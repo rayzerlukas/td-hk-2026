@@ -217,6 +217,41 @@ func TestCreationOrder(t *testing.T) {
 	}
 }
 
+// A deleted rule's place in the creation order is never handed out again, so
+// a rule created later always sorts after every rule that existed before it.
+func TestSeqIsNotReused(t *testing.T) {
+	db, repo := newRepo(t)
+	seq := func(id string) int64 {
+		t.Helper()
+		var n int64
+		if err := db.Reader().QueryRow(`SELECT seq FROM rules WHERE rule_id = ?`, id).Scan(&n); err != nil {
+			t.Fatalf("read seq of %s: %v", id, err)
+		}
+		return n
+	}
+	mk := func(id string) rule.Rule {
+		return rule.Rule{ID: id, UserID: "alice", Symbols: []string{"AAPL"}, Condition: raw(`{}`), CreatedAt: created}
+	}
+
+	insert(t, db, repo, mk("r_1"), mk("r_2"))
+	newest := seq("r_2")
+	if !del(t, db, repo, "alice", "r_2") {
+		t.Fatal("Delete found = false, want true")
+	}
+	insert(t, db, repo, mk("r_0"))
+	if got := seq("r_0"); got <= newest {
+		t.Errorf("seq of the rule created after the delete = %d, want more than the deleted rule's %d", got, newest)
+	}
+
+	list, err := repo.List(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("List error: %v", err)
+	}
+	if got, want := ids(list), []string{"r_1", "r_0"}; !slices.Equal(got, want) {
+		t.Errorf("List = %v, want %v", got, want)
+	}
+}
+
 func TestUserIsolation(t *testing.T) {
 	const ruleID = "r_0123456789abcdef"
 	owned := rule.Rule{ID: ruleID, UserID: "alice", Symbols: []string{"AAPL"}, Condition: raw(`{}`), CreatedAt: created}

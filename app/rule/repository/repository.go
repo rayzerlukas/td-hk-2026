@@ -32,11 +32,11 @@ func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, rl rule.Rule) error
 	if err != nil {
 		return fmt.Errorf("encode symbols of rule %s: %w", rl.ID, err)
 	}
-	// seq is computed here rather than from created_at because two rules can
-	// share a timestamp; the single writer makes MAX(seq)+1 race-free.
+	// seq is left to SQLite: it is the rowid, so the insert costs the same
+	// however many rules exist, and it orders rules that share a timestamp.
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at, seq)
-		SELECT ?, ?, ?, ?, ?, ?, COALESCE(MAX(seq), 0) + 1 FROM rules`,
+		INSERT INTO rules (rule_id, user_id, name, symbols, condition, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
 		rl.ID, rl.UserID, rl.Name, string(symbols), string(rl.Condition), storage.ToUnixNano(rl.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("insert rule %s: %w", rl.ID, err)

@@ -18,6 +18,11 @@ import (
 	"github.com/rayzerlukas/td-hk-2026/pkg/httpx"
 )
 
+// maxRuleBytes bounds the body of a rule. The global limit exists for eval
+// tick batches and is far more than a rule needs; a rule's condition is
+// decoded into memory as a whole, so it gets a limit of its own.
+const maxRuleBytes = 1 << 20
+
 // Controller handles the rules endpoints.
 type Controller struct {
 	rules *service.Service
@@ -52,7 +57,7 @@ func toJSON(r rule.Rule) ruleJSON {
 }
 
 func (ctl *Controller) create(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxRuleBytes))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

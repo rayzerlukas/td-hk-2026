@@ -11,8 +11,12 @@ import (
 )
 
 // Error writes the error body every non-2xx response uses: {"error": "..."}.
+// The message is written as it is, without the HTML escaping gin's default
+// JSON applies: a reason like "expected <endpoint>.<path>" is read by people
+// and agents, not rendered by a browser.
 func Error(c *gin.Context, status int, message string) {
-	c.AbortWithStatusJSON(status, gin.H{"error": message})
+	c.Abort()
+	c.PureJSON(status, gin.H{"error": message})
 }
 
 // Recovery turns a panic in a handler into a logged 500 instead of a dropped

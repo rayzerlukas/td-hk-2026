@@ -33,6 +33,7 @@ type ParamDef struct {
 	Default float64
 	Integer bool    // must be a whole number
 	Min     float64 // inclusive lower bound
+	Max     float64 // inclusive upper bound
 }
 
 // FixedParam is a parameter that is accepted with a single value.
@@ -53,6 +54,11 @@ type Params []Param
 // closeOnly is shared by every definition: ticks carry one price, so candles
 // built from them have no other series an indicator could be computed on.
 var closeOnly = FixedParam{Name: "series_type", Value: "close"}
+
+// maxPeriod is the longest period Twelve Data itself accepts. Without a bound
+// one rule could ask for a series of any length, and the engine keeps that
+// many closes in memory per symbol.
+const maxPeriod = 800
 
 var definitions = map[string]Definition{}
 
@@ -115,6 +121,8 @@ func (d Definition) Resolve(given map[string]any) (Params, error) {
 				return nil, fmt.Errorf("parameter %q must be a whole number, got %v", p.Name, n)
 			case n < p.Min:
 				return nil, fmt.Errorf("parameter %q must be at least %v, got %v", p.Name, p.Min, n)
+			case n > p.Max:
+				return nil, fmt.Errorf("parameter %q must be at most %v, got %v", p.Name, p.Max, n)
 			}
 			value = n
 		}
