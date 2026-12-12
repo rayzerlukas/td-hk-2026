@@ -7,10 +7,21 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/rayzerlukas/td-hk-2026/config"
 )
 
-func TestRouter(t *testing.T) {
-	r := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)))
+func TestHandler(t *testing.T) {
+	a, err := New(config.Config{DataDir: t.TempDir()}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("Close error: %v", err)
+		}
+	})
+	r := a.Handler()
 
 	tests := []struct {
 		name     string
@@ -22,6 +33,7 @@ func TestRouter(t *testing.T) {
 		{"health", http.MethodGet, "/healthz", http.StatusOK, `{"status":"ok"}`},
 		{"unknown path is a JSON 404", http.MethodGet, "/nope", http.StatusNotFound, `{"error":"no such endpoint: GET /nope"}`},
 		{"wrong method is a JSON 405", http.MethodPost, "/healthz", http.StatusMethodNotAllowed, `{"error":"method POST is not allowed on /healthz"}`},
+		{"rules are served", http.MethodGet, "/users/u1/rules", http.StatusOK, `{"rules":[]}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

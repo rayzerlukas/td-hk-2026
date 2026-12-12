@@ -24,10 +24,20 @@ var serveCmd = &cobra.Command{
 		}
 		log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
+		engine, err := app.New(cfg, log)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := engine.Close(); err != nil {
+				log.Error("close engine", "error", err)
+			}
+		}()
+
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 
-		return httpx.Serve(ctx, log, cfg.Addr(), app.NewRouter(log))
+		return httpx.Serve(ctx, log, cfg.Addr(), engine.Handler())
 	},
 }
 
