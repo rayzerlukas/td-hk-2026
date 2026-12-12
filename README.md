@@ -22,7 +22,7 @@ checked with our own scripts, described in the table.
 | 5 Stream at scale | passes own check | 5,000 rules of 200 users on 100 symbols; 76 requests of 100 ticks each answered in a median of 102 ms including the network round trip (8 ms locally); 10,000 alerts, exactly two per rule, none repeated |
 | 6 Fundamentals | passes | `fundamentals` 3/3 |
 | 7 Thousands of instruments under load | passes own check | 300 users ran backtests of daily indicator rules over 20 of 100 instruments each: 152 credits in total, at most 153 of the 590 per minute, no `429`. Waiting out a `429` is covered by tests on a fake clock; it was not provoked live |
-| 8 News and earnings | implemented, tests only | earnings fields work through `field` (level 6). A news rule (`{"news": {}}` as the whole condition) fires once per fresh press release of its symbol, polled from `/press_releases` once a minute; covered by tests on fakes (parsing and validation, one alert per item and rule, repeats, restart and `kill -9`, deletion, the poller), not yet checked against the live API on the deployed build |
+| 8 News and earnings | implemented; firing verified by tests only | earnings fields work through `field` (level 6). A news rule (`{"news": {}}` as the whole condition) fires once per fresh press release of its symbol, polled from `/press_releases` once a minute. Tests on fakes cover parsing and validation, one alert per item and rule, repeats, restart and `kill -9`, deletion and the poller. On the deployed build a news rule was created, survived `kill -9`, was polled against the live API and did not alert on older items; no fresh press release appeared before the freeze to see one fire |
 | 9 UI | done | the page at `/` builds a rule from `/meta`, lists and deletes rules, runs a backtest and shows alerts as they fire; checked in a browser against the deployed build |
 
 ## Run it
@@ -145,8 +145,9 @@ Where the task left a choice, the engine does this, and says so in its errors:
   created; older items are the baseline. The alert's `triggered_at` is the
   item's time and its `values` are empty. `alert_id` is derived from (rule,
   symbol, item id), so the same item never alerts twice, also after a restart.
-  `news` cannot be combined with other conditions and has no backtest; both are
-  a `400` that says so. Items arrive within about a minute (one credit per
+  A news condition inside `all` or `any` and a backtest of a news rule are a
+  `400` that says so; next to a group or a comparison, `news` is an unknown key
+  like any other and is ignored. Items arrive within about a minute (one credit per
   symbol and minute, at most 60 symbols a round).
 - **`POST /eval/ticks`** accepts only `EVAL:` symbols and is all or nothing.
 
