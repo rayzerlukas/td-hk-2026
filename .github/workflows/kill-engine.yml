@@ -1,0 +1,39 @@
+name: kill-engine
+
+# Sends kill -9 to the engine process on the Fly machine, to check that it
+# comes back with its rules and without repeating an alert. It is started by
+# hand only; the restart loop in deploy/run.sh brings the engine back.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kill-engine
+  cancel-in-progress: false
+
+jobs:
+  kill:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP: td-hk-2026
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: kill -9 the engine process
+        run: |
+          before=$(date -u +%FT%TZ)
+          flyctl ssh console --app "$FLY_APP" --command "pkill -9 -x engine"
+          echo "kill -9 sent at $before" >> "$GITHUB_STEP_SUMMARY"
+      - name: wait until the engine answers again
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS -m 2 "https://$FLY_APP.fly.dev/healthz" >/dev/null; then
+              echo "healthy again after about $((i / 2)) s" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "engine did not answer within 30 s" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
