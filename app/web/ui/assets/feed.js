@@ -196,6 +196,9 @@ export function createFeed({getUser, onStats}) {
   start();
 
   return {
+    // publishStats hands the counts out again, for a listener that did not
+    // exist yet when the alerts were loaded.
+    publishStats,
     // setRules gives the feed the rules' names for its rows and its filter.
     setRules(next) {
       rules = next;
