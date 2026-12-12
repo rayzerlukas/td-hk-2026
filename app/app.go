@@ -76,7 +76,7 @@ func New(cfg config.Config, log *slog.Logger) (*App, error) {
 	webcontroller.New().Register(r)
 	rulecontroller.New(ruleService, log).Register(r)
 	alertcontroller.New(alerts, log).Register(r)
-	streamcontroller.New(engine, cfg.EvalToken, log).Register(r)
+	streamcontroller.New(engine, log).Register(r)
 
 	return &App{addr: cfg.Addr(), log: log, db: db, engine: engine, router: r}, nil
 }

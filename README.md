@@ -9,7 +9,7 @@ The architecture is described in [docs/DESIGN.md](docs/DESIGN.md).
 ## Run
 
 ```
-cp .env.example .env    # fill in TWELVEDATA_API_KEY and EVAL_TOKEN
+cp .env.example .env    # fill in TWELVEDATA_API_KEY
 make run                # builds ./bin/engine and serves on :8080
 make check              # gofmt, golangci-lint, go test -race
 ```

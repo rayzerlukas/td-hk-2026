@@ -1,11 +1,12 @@
 // Package controller serves POST /eval/ticks, through which the graders feed
-// their own ticks for EVAL: symbols into the engine.
+// their own ticks for EVAL: symbols into the engine. The endpoint is public, as
+// the task requires: it takes no authentication and ignores an Authorization
+// header.
 package controller
 
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,35 +37,19 @@ type Submitter interface {
 
 // Controller handles the eval ticks endpoint.
 type Controller struct {
-	engine    Submitter
-	evalToken string
-	log       *slog.Logger
+	engine Submitter
+	log    *slog.Logger
 }
 
-// New returns the controller. evalToken is the bearer token POST /eval/ticks
-// requires; when it is empty every request is rejected.
-func New(engine Submitter, evalToken string, log *slog.Logger) *Controller {
-	return &Controller{engine: engine, evalToken: evalToken, log: log}
+// New returns the controller on top of the engine. The endpoint it serves
+// is public.
+func New(engine Submitter, log *slog.Logger) *Controller {
+	return &Controller{engine: engine, log: log}
 }
 
 // Register adds the controller's routes to r.
 func (ctl *Controller) Register(r gin.IRouter) {
-	r.POST("/eval/ticks", ctl.authenticate, ctl.submit)
-}
-
-// authenticate runs before the body is read, so an unauthenticated client
-// cannot make the server read and parse a large batch.
-func (ctl *Controller) authenticate(c *gin.Context) {
-	scheme, token, ok := strings.Cut(c.GetHeader("Authorization"), " ")
-	// An empty configured token would otherwise accept "Bearer " with nothing after it.
-	valid := ok && ctl.evalToken != "" && strings.EqualFold(scheme, "Bearer") &&
-		subtle.ConstantTimeCompare([]byte(token), []byte(ctl.evalToken)) == 1
-	if !valid {
-		c.Header("WWW-Authenticate", "Bearer")
-		httpx.Error(c, http.StatusUnauthorized, "missing or invalid bearer token; send Authorization: Bearer <token>")
-		return
-	}
-	c.Next()
+	r.POST("/eval/ticks", ctl.submit)
 }
 
 func (ctl *Controller) submit(c *gin.Context) {

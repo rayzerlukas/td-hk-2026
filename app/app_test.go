@@ -14,15 +14,12 @@ import (
 	"github.com/rayzerlukas/td-hk-2026/config"
 )
 
-// evalToken is the bearer token of the test applications.
-const evalToken = "test-token"
-
 // newApp returns a running App on the database in dir. Port 0 lets the system
 // pick a free port; the tests talk to the handler directly. The App is
 // stopped and closed when the test ends.
 func newApp(t *testing.T, dir string) *App {
 	t.Helper()
-	a, err := New(config.Config{DataDir: dir, EvalToken: evalToken}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := New(config.Config{DataDir: dir}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("New error: %v", err)
 	}
@@ -147,7 +144,7 @@ func TestStreamAlertOncePerFiring(t *testing.T) {
 
 	post := func(a *App, ticks string) {
 		t.Helper()
-		status, body := call(a, http.MethodPost, "/eval/ticks", `{"ticks": [`+ticks+`]}`, "Authorization", "Bearer "+evalToken)
+		status, body := call(a, http.MethodPost, "/eval/ticks", `{"ticks": [`+ticks+`]}`)
 		if status != http.StatusOK {
 			t.Fatalf("POST /eval/ticks: status = %d, body = %s, want 200", status, body)
 		}
@@ -199,11 +196,6 @@ func TestStreamAlertOncePerFiring(t *testing.T) {
 		t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
 	}
 
-	// Without the token nothing is fed.
-	if status, _ := call(a, http.MethodPost, "/eval/ticks", `{"ticks": []}`); status != http.StatusUnauthorized {
-		t.Errorf("POST /eval/ticks without a token: status = %d, want 401", status)
-	}
-
 	post(a,
 		`{"symbol": "EVAL:A", "price": 1.0849, "timestamp": "2026-12-12T15:00:00.120Z"},
 		 {"symbol": "EVAL:A", "price": 1.0852, "timestamp": "2026-12-12T15:00:00.480Z"}`)
@@ -212,8 +204,7 @@ func TestStreamAlertOncePerFiring(t *testing.T) {
 	// An out-of-order batch is a 400 that names the tick, and applies nothing.
 	status, body = call(a, http.MethodPost, "/eval/ticks",
 		`{"ticks": [{"symbol": "EVAL:A", "price": 1.08, "timestamp": "2026-12-12T15:00:00.500Z"},
-		            {"symbol": "EVAL:A", "price": 1.09, "timestamp": "2026-12-12T15:00:00.100Z"}]}`,
-		"Authorization", "Bearer "+evalToken)
+		            {"symbol": "EVAL:A", "price": 1.09, "timestamp": "2026-12-12T15:00:00.100Z"}]}`)
 	if wantBody := `{"error":"ticks[1]: EVAL:A timestamp 2026-12-12T15:00:00.100Z is before the previous tick"}`; status != http.StatusBadRequest || body != wantBody {
 		t.Errorf("out-of-order batch: status = %d, body = %s, want 400 %s", status, body, wantBody)
 	}

@@ -18,8 +18,6 @@ import (
 	"github.com/rayzerlukas/td-hk-2026/pkg/httpx"
 )
 
-const token = "s3cret-eval-token"
-
 // fakeEngine records what it was given and answers with accepted or err.
 type fakeEngine struct {
 	calls int
@@ -38,18 +36,15 @@ func (f *fakeEngine) Submit(ctx context.Context, ticks []stream.Tick) (int, erro
 	return len(ticks), nil
 }
 
-func newRouter(engine Submitter, evalToken string, logTo io.Writer) http.Handler {
+func newRouter(engine Submitter, logTo io.Writer) http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	New(engine, evalToken, slog.New(slog.NewTextHandler(logTo, nil))).Register(r)
+	New(engine, slog.New(slog.NewTextHandler(logTo, nil))).Register(r)
 	return r
 }
 
-func post(api http.Handler, auth, body string) *httptest.ResponseRecorder {
+func post(api http.Handler, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/eval/ticks", strings.NewReader(body))
-	if auth != "" {
-		req.Header.Set("Authorization", auth)
-	}
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, req)
 	return w
@@ -71,81 +66,30 @@ const example = `{"ticks": [
   {"symbol": "EVAL:A", "price": 1.0852, "timestamp": "2026-12-12T15:00:00.480Z"}
 ]}`
 
-func TestUnauthorized(t *testing.T) {
-	const want = `{"error":"missing or invalid bearer token; send Authorization: Bearer <token>"}`
-	tests := []struct {
-		name      string
-		evalToken string
-		auth      string
-		body      string
-	}{
-		{"no header", token, "", example},
-		{"wrong scheme", token, "Basic " + token, example},
-		{"scheme only", token, "Bearer", example},
-		{"wrong token", token, "Bearer not-the-token", example},
-		{"token prefix", token, "Bearer " + token[:5], example},
-		{"token with extra space", token, "Bearer  " + token, example},
-		{"empty configured token", "", "Bearer ", example},
-		{"empty configured token, some token", "", "Bearer anything", example},
-		// The body is not read before authentication: invalid JSON still gets 401.
-		{"wrong token, invalid body", token, "Bearer nope", `{not json`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+// The endpoint is public: a request is served the same with or without an
+// Authorization header, whatever the header holds.
+func TestAuthorizationIgnored(t *testing.T) {
+	for _, auth := range []string{"", "Bearer whatever", "Basic dXNlcjpwYXNz"} {
+		t.Run(auth, func(t *testing.T) {
 			engine := &fakeEngine{}
-			w := post(newRouter(engine, tt.evalToken, io.Discard), tt.auth, tt.body)
-			wantBody(t, w, http.StatusUnauthorized, want)
-			if got := w.Header().Get("WWW-Authenticate"); got != "Bearer" {
-				t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+			req := httptest.NewRequest(http.MethodPost, "/eval/ticks", strings.NewReader(example))
+			req.Header.Set("Content-Type", "application/json")
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
 			}
-			if engine.calls != 0 {
-				t.Errorf("engine called %d times", engine.calls)
-			}
-		})
-	}
-}
-
-// The body must not even be read without a valid token.
-func TestUnauthorizedBodyNotRead(t *testing.T) {
-	engine := &fakeEngine{}
-	api := newRouter(engine, token, io.Discard)
-	body := &readCounter{r: strings.NewReader(example)}
-	req := httptest.NewRequest(http.MethodPost, "/eval/ticks", body)
-	req.Header.Set("Authorization", "Bearer wrong")
-	w := httptest.NewRecorder()
-	api.ServeHTTP(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want 401", w.Code)
-	}
-	if body.n != 0 {
-		t.Errorf("%d bytes of the body were read before authentication", body.n)
-	}
-}
-
-type readCounter struct {
-	r io.Reader
-	n int
-}
-
-func (rc *readCounter) Read(p []byte) (int, error) {
-	n, err := rc.r.Read(p)
-	rc.n += n
-	return n, err
-}
-
-func TestSchemeIsCaseInsensitive(t *testing.T) {
-	for _, scheme := range []string{"Bearer", "bearer", "BEARER"} {
-		t.Run(scheme, func(t *testing.T) {
-			engine := &fakeEngine{}
-			w := post(newRouter(engine, token, io.Discard), scheme+" "+token, example)
+			w := httptest.NewRecorder()
+			newRouter(engine, io.Discard).ServeHTTP(w, req)
 			wantBody(t, w, http.StatusOK, `{"accepted":2}`)
+			if engine.calls != 1 {
+				t.Errorf("engine called %d times, want once", engine.calls)
+			}
 		})
 	}
 }
 
 func TestAcceptsExample(t *testing.T) {
 	engine := &fakeEngine{}
-	w := post(newRouter(engine, token, io.Discard), "Bearer "+token, example)
+	w := post(newRouter(engine, io.Discard), example)
 	wantBody(t, w, http.StatusOK, `{"accepted":2}`)
 	want := []stream.Tick{
 		{Symbol: "EVAL:A", Price: 1.0849, Time: time.Date(2026, 12, 12, 15, 0, 0, 120_000_000, time.UTC)},
@@ -179,7 +123,7 @@ func TestTickValues(t *testing.T) {
 	  {"symbol": "EVAL:B", "price": 0, "timestamp": "2026-12-12T15:00:01.000001Z"}
 	]}`
 	engine := &fakeEngine{}
-	w := post(newRouter(engine, token, io.Discard), "Bearer "+token, body)
+	w := post(newRouter(engine, io.Discard), body)
 	wantBody(t, w, http.StatusOK, `{"accepted":3}`)
 	sameTicks(t, engine.got, []stream.Tick{
 		{Symbol: "EVAL:eur/usd ", Price: -0.0005, Time: time.Date(2026, 12, 12, 15, 0, 0, 123_456_789, time.UTC)},
@@ -191,7 +135,7 @@ func TestTickValues(t *testing.T) {
 func TestEmptyBatch(t *testing.T) {
 	for _, body := range []string{`{"ticks": []}`, `{"ticks":[ ]}`} {
 		engine := &fakeEngine{}
-		w := post(newRouter(engine, token, io.Discard), "Bearer "+token, body)
+		w := post(newRouter(engine, io.Discard), body)
 		wantBody(t, w, http.StatusOK, `{"accepted":0}`)
 		if engine.calls != 0 {
 			t.Errorf("%s: engine called %d times, want never", body, engine.calls)
@@ -223,7 +167,7 @@ func TestBadBody(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			engine := &fakeEngine{}
-			w := post(newRouter(engine, token, io.Discard), "Bearer "+token, tt.body)
+			w := post(newRouter(engine, io.Discard), tt.body)
 			wantBody(t, w, http.StatusBadRequest, tt.want)
 			if engine.calls != 0 {
 				t.Errorf("engine called %d times", engine.calls)
@@ -287,7 +231,7 @@ func TestBadTick(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			engine := &fakeEngine{}
 			body := `{"ticks": [` + valid + `, ` + tt.tick + `, {"symbol": "nope"}]}`
-			w := post(newRouter(engine, token, io.Discard), "Bearer "+token, body)
+			w := post(newRouter(engine, io.Discard), body)
 			wantBody(t, w, http.StatusBadRequest, `{"error":"`+tt.want+`"}`)
 			if engine.calls != 0 {
 				t.Errorf("engine called %d times, want never", engine.calls)
@@ -316,7 +260,7 @@ func TestEngineErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var logs strings.Builder
 			engine := &fakeEngine{err: tt.err}
-			w := post(newRouter(engine, token, &logs), "Bearer "+token, example)
+			w := post(newRouter(engine, &logs), example)
 			wantBody(t, w, tt.status, tt.body)
 			if engine.calls != 1 {
 				t.Errorf("engine called %d times, want once", engine.calls)
@@ -336,10 +280,9 @@ func TestEngineErrors(t *testing.T) {
 func TestEngineGetsRequestContext(t *testing.T) {
 	type key struct{}
 	engine := &fakeEngine{}
-	api := newRouter(engine, token, io.Discard)
+	api := newRouter(engine, io.Discard)
 	req := httptest.NewRequest(http.MethodPost, "/eval/ticks", strings.NewReader(example))
 	req = req.WithContext(context.WithValue(req.Context(), key{}, "request"))
-	req.Header.Set("Authorization", "Bearer "+token)
 	api.ServeHTTP(httptest.NewRecorder(), req)
 	if engine.ctx == nil || engine.ctx.Value(key{}) != "request" {
 		t.Error("engine did not get the request's context")
@@ -351,8 +294,8 @@ func TestBodyTooLarge(t *testing.T) {
 	r := gin.New()
 	r.Use(httpx.BodyLimit(int64(len(example) - 1)))
 	engine := &fakeEngine{}
-	New(engine, token, slog.New(slog.NewTextHandler(io.Discard, nil))).Register(r)
-	w := post(r, "Bearer "+token, example)
+	New(engine, slog.New(slog.NewTextHandler(io.Discard, nil))).Register(r)
+	w := post(r, example)
 	wantBody(t, w, http.StatusRequestEntityTooLarge, `{"error":"request body too large"}`)
 	if engine.calls != 0 {
 		t.Errorf("engine called %d times", engine.calls)
@@ -378,7 +321,7 @@ func batch(n int) string {
 func TestLargeBatch(t *testing.T) {
 	const n = 20_000
 	engine := &fakeEngine{}
-	w := post(newRouter(engine, token, io.Discard), "Bearer "+token, batch(n))
+	w := post(newRouter(engine, io.Discard), batch(n))
 	wantBody(t, w, http.StatusOK, fmt.Sprintf(`{"accepted":%d}`, n))
 	if len(engine.got) != n {
 		t.Fatalf("engine got %d ticks, want %d", len(engine.got), n)
