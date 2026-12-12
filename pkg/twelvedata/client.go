@@ -34,9 +34,6 @@ const (
 	maxMessageBytes = 200
 
 	dailyInterval = "1day"
-	// dailyGrace keeps a daily series a minute past UTC midnight, so the
-	// refetch happens once the API has opened the new day's candle.
-	dailyGrace = 60 * time.Second
 	// documentTTL is how old fundamentals may be: the task allows one day.
 	documentTTL = 24 * time.Hour
 )
@@ -58,8 +55,8 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("twelvedata: API error %d: %s", e.Code, e.Message)
 }
 
-// errStaleCredit means a credit was granted in a minute that ended before the
-// request could be sent; sending it then would spend the next minute's budget.
+// errStaleCredit means a credit could no longer be spent when the request
+// was ready to be sent: its minute had ended, or a 429 had come in meanwhile.
 var errStaleCredit = errors.New("twelvedata: credit expired before the request was sent")
 
 // endpointName is what an indicator or document endpoint may be called, so
@@ -93,6 +90,21 @@ type ClientConfig struct {
 	// belongs to; it must be the limiter's clock. Default time.Now.
 	Now         func() time.Time
 	MaxInFlight int // concurrent HTTP requests; default 8
+}
+
+// Candles is a candle series with what the API says about its instrument.
+type Candles struct {
+	Bars []Bar // oldest first
+	// Type is the instrument type from the answer's meta, e.g. "Common
+	// Stock", "ETF", "Digital Currency", "Physical Currency"; "" if absent.
+	Type string
+}
+
+// IndicatorSeries is an indicator series with what the API says about its
+// instrument.
+type IndicatorSeries struct {
+	Rows []IndicatorRow // oldest first
+	Type string         // as Candles.Type
 }
 
 // Bar is one candle; only the close is needed by the engine.
@@ -214,7 +226,7 @@ func NewClient(cfg ClientConfig) *Client {
 }
 
 // TimeSeries returns up to outputsize candles of symbol, oldest first.
-func (c *Client) TimeSeries(ctx context.Context, class Class, symbol, interval string, outputsize int) ([]Bar, error) {
+func (c *Client) TimeSeries(ctx context.Context, class Class, symbol, interval string, outputsize int) (Candles, error) {
 	r := request{
 		endpoint: "/time_series",
 		params:   seriesParams(symbol, interval, outputsize),
@@ -225,9 +237,9 @@ func (c *Client) TimeSeries(ctx context.Context, class Class, symbol, interval s
 
 // Indicator returns up to outputsize rows of the indicator, oldest first,
 // each with the candle close where the API sends one (see IndicatorRow.HasClose).
-func (c *Client) Indicator(ctx context.Context, class Class, name, symbol, interval string, params []Param, outputsize int) ([]IndicatorRow, error) {
+func (c *Client) Indicator(ctx context.Context, class Class, name, symbol, interval string, params []Param, outputsize int) (IndicatorSeries, error) {
 	if !endpointName.MatchString(name) {
-		return nil, ErrNoData
+		return IndicatorSeries{}, ErrNoData
 	}
 	q := seriesParams(symbol, interval, outputsize)
 	for _, p := range params {
@@ -371,7 +383,7 @@ func (c *Client) fetchAPI(cl *call, key string, r request) ([]byte, error) {
 		}
 		status, body, err := c.send(cl.ctx, key, minute)
 		if errors.Is(err, errStaleCredit) {
-			c.log.Debug("twelvedata credit expired while waiting for a connection; acquiring another", "request", key)
+			c.log.Debug("twelvedata credit could not be spent any more; acquiring another", "request", key)
 			continue
 		}
 		if err != nil {
@@ -397,7 +409,6 @@ func (c *Client) fetchAPI(cl *call, key string, r request) ([]byte, error) {
 		case code == http.StatusTooManyRequests:
 			// Another try in this minute would be refused too: wait for the next.
 			c.rateLimited.Add(1)
-			c.limiter.Exhausted()
 			c.log.Warn("twelvedata credits used up; waiting for the next minute", "request", key)
 		case noData:
 			c.noData.Add(1)
@@ -424,7 +435,7 @@ func (c *Client) acquire(cl *call) (time.Time, error) {
 		cl.reprioritize = cancel
 		c.mu.Unlock()
 
-		err := c.limiter.Acquire(ctx, class)
+		minute, err := c.limiter.Acquire(ctx, class)
 
 		c.mu.Lock()
 		cl.reprioritize = nil
@@ -433,7 +444,7 @@ func (c *Client) acquire(cl *call) (time.Time, error) {
 		cancel()
 
 		if err == nil {
-			return minuteOf(c.now()), nil
+			return minute, nil
 		}
 		if !raised || cl.ctx.Err() != nil {
 			return time.Time{}, err
@@ -449,7 +460,8 @@ func (c *Client) send(ctx context.Context, key string, minute time.Time) (int, [
 		return 0, nil, ctx.Err()
 	}
 	defer func() { <-c.slots }()
-	if !minuteOf(c.now()).Equal(minute) {
+	// The wait for a connection may have outlasted the credit.
+	if !c.limiter.Usable(minute) {
 		return 0, nil, errStaleCredit
 	}
 
@@ -470,6 +482,11 @@ func (c *Client) send(ctx context.Context, key string, minute time.Time) (int, [
 	if err != nil {
 		return 0, nil, requestError(key, err)
 	}
+	// Said here, while this request still holds its connection: the calls
+	// waiting for one must find the limiter stopped when they get it.
+	if code, _ := answerCode(resp.StatusCode, body); code == http.StatusTooManyRequests {
+		c.limiter.Exhausted()
+	}
 	return resp.StatusCode, body, nil
 }
 
@@ -489,12 +506,13 @@ func (c *Client) observe(h http.Header, minute time.Time) {
 	}
 }
 
-// store caches an answer when the request is cacheable.
+// store caches an answer when the request is cacheable. The answer has been
+// paid for, so it is kept even if everyone who asked has gone meanwhile.
 func (c *Client) store(ctx context.Context, key string, body []byte, status int, expires time.Time) {
 	if c.cache == nil || expires.IsZero() {
 		return
 	}
-	if err := c.cache.Put(ctx, key, body, status, expires); err != nil {
+	if err := c.cache.Put(context.WithoutCancel(ctx), key, body, status, expires); err != nil {
 		c.log.Warn("twelvedata cache write failed", "request", key, "err", err)
 	}
 }
@@ -561,34 +579,41 @@ func seriesParams(symbol, interval string, outputsize int) url.Values {
 }
 
 // seriesExpiry is when a series fetched at now goes stale. Only daily series
-// are cached: an intraday series is out of date within its interval.
+// are cached: an intraday series is out of date within its interval. A daily
+// series goes stale at the next UTC midnight exactly: from that moment the
+// day's candle counts as closed, and the cached copy still has it as it was
+// when it was open.
 func seriesExpiry(now time.Time, interval string) time.Time {
 	if interval != dailyInterval {
 		return time.Time{}
 	}
 	u := now.UTC()
-	return time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC).Add(dailyGrace)
+	return time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC)
 }
 
 func minuteOf(t time.Time) time.Time {
 	return t.UTC().Truncate(time.Minute)
 }
 
-// parseRows reads the "values" rows of a series answer.
-func parseRows(body []byte) ([]map[string]json.RawMessage, error) {
+// parseRows reads the "values" rows of a series answer and the instrument
+// type from its meta.
+func parseRows(body []byte) (rows []map[string]json.RawMessage, instrument string, err error) {
 	var doc struct {
+		Meta struct {
+			Type string `json:"type"`
+		} `json:"meta"`
 		Values []map[string]json.RawMessage `json:"values"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("parse series: %w", err)
+		return nil, "", fmt.Errorf("parse series: %w", err)
 	}
-	return doc.Values, nil
+	return doc.Values, doc.Meta.Type, nil
 }
 
-func parseBars(body []byte) ([]Bar, error) {
-	rows, err := parseRows(body)
+func parseBars(body []byte) (Candles, error) {
+	rows, instrument, err := parseRows(body)
 	if err != nil {
-		return nil, err
+		return Candles{}, err
 	}
 	bars := make([]Bar, 0, len(rows))
 	for _, row := range rows {
@@ -605,13 +630,13 @@ func parseBars(body []byte) ([]Bar, error) {
 	// The API sends newest first; sorting rather than reversing also holds
 	// if it ever does not.
 	slices.SortStableFunc(bars, func(a, b Bar) int { return a.Time.Compare(b.Time) })
-	return bars, nil
+	return Candles{Bars: bars, Type: instrument}, nil
 }
 
-func parseIndicatorRows(body []byte) ([]IndicatorRow, error) {
-	rows, err := parseRows(body)
+func parseIndicatorRows(body []byte) (IndicatorSeries, error) {
+	rows, instrument, err := parseRows(body)
 	if err != nil {
-		return nil, err
+		return IndicatorSeries{}, err
 	}
 	out := make([]IndicatorRow, 0, len(rows))
 	for _, row := range rows {
@@ -635,7 +660,7 @@ func parseIndicatorRows(body []byte) ([]IndicatorRow, error) {
 		out = append(out, IndicatorRow{Time: t, Values: values, Close: closePrice, HasClose: hasClose})
 	}
 	slices.SortStableFunc(out, func(a, b IndicatorRow) int { return a.Time.Compare(b.Time) })
-	return out, nil
+	return IndicatorSeries{Rows: out, Type: instrument}, nil
 }
 
 func parseDocument(body []byte) (json.RawMessage, error) {

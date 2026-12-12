@@ -24,7 +24,7 @@ func TestLiveSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TimeSeries: %v", err)
 	}
-	for _, b := range bars {
+	for _, b := range bars.Bars {
 		t.Logf("AAPL 1day %s close %v", b.Time.Format(time.DateOnly), b.Close)
 	}
 
@@ -32,7 +32,7 @@ func TestLiveSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Indicator: %v", err)
 	}
-	for _, r := range rows {
+	for _, r := range rows.Rows {
 		t.Logf("ETH/USD rsi %s %v close %v", r.Time.Format(time.DateOnly), r.Values, r.Close)
 	}
 
@@ -43,7 +43,10 @@ func TestLiveSmoke(t *testing.T) {
 	t.Logf("AAPL earnings: %.300s", doc)
 	t.Logf("stats: %+v", client.Stats())
 
-	if len(bars) != 5 || len(rows) != 5 {
-		t.Errorf("got %d bars and %d rows, want 5 each", len(bars), len(rows))
+	if len(bars.Bars) != 5 || len(rows.Rows) != 5 {
+		t.Errorf("got %d bars and %d rows, want 5 each", len(bars.Bars), len(rows.Rows))
+	}
+	if bars.Type != "Common Stock" || rows.Type != "Digital Currency" {
+		t.Errorf("instrument types %q and %q, want Common Stock and Digital Currency", bars.Type, rows.Type)
 	}
 }

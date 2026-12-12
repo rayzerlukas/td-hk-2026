@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
@@ -48,6 +51,20 @@ func NewSQLiteCache(dir string) (*SQLiteCache, error) {
 		return nil, fmt.Errorf("open cache: %w", err)
 	}
 	return &SQLiteCache{db: db}, nil
+}
+
+// RemoveSQLiteCache deletes the cache in dir: the database and the files
+// SQLite keeps next to it. A cache holds nothing that cannot be fetched
+// again, so a damaged one is thrown away rather than repaired. Files that
+// are not there are not an error.
+func RemoveSQLiteCache(dir string) error {
+	var errs []error
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(dir, cacheFile+suffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Close closes the database.

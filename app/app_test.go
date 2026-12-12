@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -608,5 +611,86 @@ func TestBacktestWithoutKey(t *testing.T) {
 	}
 	if status, body := call(a, http.MethodGet, "/status", ""); status != http.StatusOK || !strings.HasSuffix(body, `,"credits":null}`) {
 		t.Errorf("GET /status without a key: status = %d, body = %s, want credits null", status, body)
+	}
+}
+
+// The cache only saves credits. A cache.db that cannot be opened must not
+// keep the engine from starting: it is replaced by an empty one, and if it
+// cannot be replaced the engine runs without a cache.
+func TestDamagedCache(t *testing.T) {
+	const series = `{"meta":{"symbol":"AAPL","interval":"1day","type":"Common Stock"},"values":[
+		{"datetime":"2024-03-05","close":"356"},{"datetime":"2024-03-04","close":"350"}],"status":"ok"}`
+	const want = `{"alerts":[{"symbol":"AAPL","triggered_at":"2024-03-05","values":{"price":356}}]}`
+
+	tests := []struct {
+		name string
+		// damage makes <dir>/cache.db unusable.
+		damage       func(t *testing.T, path string)
+		wantLog      string
+		wantRequests int // for two backtests of the same rule
+	}{
+		{
+			name: "random bytes: replaced by an empty cache",
+			damage: func(t *testing.T, path string) {
+				garbage := make([]byte, 8192)
+				if _, err := rand.Read(garbage); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, garbage, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog:      `level=WARN msg="Twelve Data cache cannot be opened; deleting it and starting an empty one"`,
+			wantRequests: 1,
+		},
+		{
+			name: "cannot be deleted: no cache",
+			damage: func(t *testing.T, path string) {
+				// A directory that is not empty can be neither opened as a
+				// database nor removed like a file.
+				if err := os.MkdirAll(filepath.Join(path, "in the way"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog:      `level=ERROR msg="Twelve Data cache cannot be deleted; running without a cache, every call costs a credit"`,
+			wantRequests: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rest := tdtest.NewREST(nil)
+			t.Cleanup(rest.Close)
+			rest.Set("/time_series", "AAPL", tdtest.Answer{Body: series})
+			dir := t.TempDir()
+			tt.damage(t, filepath.Join(dir, "cache.db"))
+
+			logs := &logBuffer{}
+			cfg := config.Config{DataDir: dir, TwelveDataAPIKey: "k", CreditsPerMinute: 590}
+			a, err := newWithTwelveData(cfg, slog.New(slog.NewTextHandler(logs, nil)), "", rest.URL())
+			if err != nil {
+				t.Fatalf("newWithTwelveData error: %v", err)
+			}
+			runApp(t, a)
+			if !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log has no line %s:\n%s", tt.wantLog, logs.String())
+			}
+
+			status, body := call(a, http.MethodPost, "/users/u1/rules",
+				`{"symbols": ["AAPL"], "condition": {"left": {"price": {}}, "op": "crosses_above", "right": {"value": 355}}}`)
+			var created struct {
+				RuleID string `json:"rule_id"`
+			}
+			if err := json.Unmarshal([]byte(body), &created); err != nil || status != http.StatusCreated {
+				t.Fatalf("POST rule: status = %d, body = %s, want 201", status, body)
+			}
+			for range 2 {
+				if status, body := call(a, http.MethodGet, "/users/u1/rules/"+created.RuleID+"/backtest?days=1", ""); status != http.StatusOK || body != want {
+					t.Errorf("backtest: status = %d, body = %s, want 200 %s", status, body, want)
+				}
+			}
+			if got := len(rest.Requests()); got != tt.wantRequests {
+				t.Errorf("%d requests for two backtests, want %d", got, tt.wantRequests)
+			}
+		})
 	}
 }

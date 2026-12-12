@@ -73,6 +73,14 @@ func publicData(t *testing.T) *fakeData {
 	for symbol, doc := range file.Earnings {
 		fake.documents[documentCall("earnings", symbol)] = string(doc)
 	}
+	// As the live API has it: every series names its instrument's type, and
+	// /earnings answers for the fund too, with reports that are not its own.
+	fake.types = map[string]string{
+		"AAPL": "Common Stock", "MSFT": "Common Stock", "SPY": "ETF",
+		"BTC/USD": "Digital Currency", "ETH/USD": "Digital Currency",
+		"EUR/USD": "Physical Currency", "GBP/USD": "Physical Currency",
+	}
+	fake.documents[documentCall("earnings", "SPY")] = spyEarnings
 	return fake
 }
 
@@ -142,6 +150,11 @@ func TestPublicCases(t *testing.T) {
 						t.Errorf("fired:\n got %v\nwant %v", got, want)
 					}
 				})
+			}
+			// F03 holds because a fund has no earnings, not because the
+			// API's answer for it happens to give nothing to fire on.
+			if slices.Contains(fake.log(), documentCall("earnings", "SPY")) {
+				t.Error("the earnings of the fund SPY were asked for")
 			}
 		})
 	}

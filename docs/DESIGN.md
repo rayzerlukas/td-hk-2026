@@ -225,11 +225,13 @@ cleared in between.
   it has requests waiting, so backtests cannot starve warm-up.
 - A `429`, as an HTTP status or as `code` in the response body, stops all granting
   until the next minute starts; then the request is retried. Nothing retries
-  immediately.
+  immediately, and a request that already held a credit for the exhausted minute
+  is not sent into it either.
 - Identical requests that are in flight at the same time are merged into one call.
 - Responses are cached in `cache.db`, a second SQLite file, so cache writes never
   compete with the engine's commits. Daily candles and daily indicator series
-  expire one minute after the next UTC midnight, fundamentals after 24 hours, and
+  expire exactly at the next UTC midnight (the moment a candle that was open
+  becomes a closed one), fundamentals after 24 hours, and
   "this symbol has no such data" answers likewise. A cache key carries no date,
   so each day's answer replaces the previous one and the cache does not grow with
   time. A restart or deploy spends no credits on data that is still valid.
@@ -277,6 +279,13 @@ from the object named like the endpoint
 (`statistics.valuations_metrics.trailing_pe`, where the response wraps everything
 in `statistics`). A path that leads nowhere, to `null` or to something that is not
 a number does not exist for that symbol.
+
+**Funds have no company reports.** The task says a path such as `earnings` does
+not exist for an ETF, but the live API answers `/earnings` for funds with rows
+that are not the fund's own. For an instrument the API types as `ETF`, the
+company-report endpoints (`earnings`, `income_statement`, `balance_sheet`,
+`cash_flow`) are therefore treated as non-existent and not fetched. Other
+endpoints, such as `statistics`, are read for funds like for stocks.
 
 A candle counts once its day is over: a candle dated today (UTC) or later is still
 open and is dropped. "The last N trading days" are the N most recent closed

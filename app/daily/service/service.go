@@ -46,6 +46,23 @@ func seriesLength(days int) int {
 	return longSeries
 }
 
+// companyReports are the endpoints that hold a company's own reports. A fund
+// has none. The API answers them for a fund all the same (/earnings for SPY
+// has rows), with data that is not the fund's own, while the task says the
+// path does not exist for an ETF and the reference alerts are built that
+// way. So for an instrument the API calls an ETF these endpoints are not
+// asked at all, and their fields do not exist for it. Everything else, such
+// as statistics, is the fund's own and is fetched as for a stock.
+var companyReports = map[string]bool{
+	"earnings":         true,
+	"income_statement": true,
+	"balance_sheet":    true,
+	"cash_flow":        true,
+}
+
+// typeETF is the instrument type the API gives a fund in a series' meta.
+const typeETF = "ETF"
+
 // symbolWorkers bounds how many symbols of one rule are fetched and
 // evaluated at the same time. The credit limiter decides how fast the calls
 // really go; this only keeps a rule with thousands of symbols from starting
@@ -64,11 +81,12 @@ var (
 // satisfies it through a thin adapter in this package; tests use a fake.
 //
 // Both series are daily, at most rows long, oldest first, and may end with
-// candles that are not closed yet. twelvedata.ErrNoData means the API has no
-// such data for the symbol, which is an answer and not a failure.
+// candles that are not closed yet; each comes with the instrument's type.
+// twelvedata.ErrNoData means the API has no such data for the symbol, which
+// is an answer and not a failure.
 type MarketData interface {
-	Closes(ctx context.Context, symbol string, rows int) ([]twelvedata.Bar, error)
-	Indicator(ctx context.Context, symbol string, ind *condition.Indicator, rows int) ([]twelvedata.IndicatorRow, error)
+	Closes(ctx context.Context, symbol string, rows int) (twelvedata.Candles, error)
+	Indicator(ctx context.Context, symbol string, ind *condition.Indicator, rows int) (twelvedata.IndicatorSeries, error)
 	Document(ctx context.Context, endpoint, symbol string) (json.RawMessage, error)
 }
 
@@ -222,27 +240,39 @@ func (r *run) symbol(symbol string) []Firing {
 	return r.evaluate(symbol, data)
 }
 
-// fetch reads everything the condition needs for one symbol, concurrently.
-// ok is false when the symbol has no candles or the backtest has failed.
+// fetch reads everything the condition needs for one symbol, the series and
+// the documents concurrently. ok is false when the symbol has no candles or
+// the backtest has failed.
 func (r *run) fetch(symbol string) (data *symbolData, ok bool) {
 	var (
 		wg         sync.WaitGroup
 		noCandles  atomic.Bool
-		closes     []twelvedata.Bar
-		indicators = make([][]twelvedata.IndicatorRow, len(r.inputs.indicators))
+		candles    twelvedata.Candles
+		indicators = make([]twelvedata.IndicatorSeries, len(r.inputs.indicators))
 		documents  = make([]any, len(r.inputs.endpoints))
 	)
 	// get runs one fetch. A missing candle series means the symbol has no
 	// trading days to report; a missing document only means its fields do
 	// not exist for the symbol.
-	get := func(what string, candles bool, fetch func() error) {
+	get := func(what string, series bool, fetch func() error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if missing := r.missing(symbol, what, fetch()); missing && candles {
+			if missing := r.missing(symbol, what, fetch()); missing && series {
 				noCandles.Store(true)
 			}
 		}()
+	}
+	document := func(i int) {
+		endpoint := r.inputs.endpoints[i]
+		get(endpoint, false, func() error {
+			raw, err := r.data.Document(r.ctx, endpoint, symbol)
+			if err != nil {
+				return err
+			}
+			documents[i], err = decodeDocument(raw)
+			return err
+		})
 	}
 
 	for i, ind := range r.inputs.indicators {
@@ -253,21 +283,16 @@ func (r *run) fetch(symbol string) (data *symbolData, ok bool) {
 	}
 	// An indicator row carries its candle's close, so a rule with an
 	// indicator usually needs no call for the closes.
-	if len(r.inputs.indicators) == 0 {
+	if len(indicators) == 0 {
 		get(closesInput, true, func() (err error) {
-			closes, err = r.closes(symbol)
+			candles, err = r.closes(symbol)
 			return err
 		})
 	}
 	for i, endpoint := range r.inputs.endpoints {
-		get(endpoint, false, func() error {
-			raw, err := r.data.Document(r.ctx, endpoint, symbol)
-			if err != nil {
-				return err
-			}
-			documents[i], err = decodeDocument(raw)
-			return err
-		})
+		if !companyReports[endpoint] {
+			document(i)
+		}
 	}
 	wg.Wait()
 	if r.ctx.Err() != nil || noCandles.Load() {
@@ -275,15 +300,31 @@ func (r *run) fetch(symbol string) (data *symbolData, ok bool) {
 	}
 
 	if len(indicators) > 0 {
-		var withCloses bool
-		if closes, withCloses = closesOf(indicators); !withCloses {
-			// A few indicators (ichimoku, vwap) come without their candles.
-			// Only a rule built on nothing but those pays for this call.
+		var enough bool
+		if candles, enough = r.candlesOf(indicators); !enough {
+			// Two cases pay for this call. A few indicators (ichimoku, vwap)
+			// come without their candles. And an indicator starts later than
+			// the candles do, by its period: on a young symbol its rows would
+			// cut the window short, and a price condition would lose days.
 			var err error
-			closes, err = r.closes(symbol)
+			candles, err = r.closes(symbol)
 			if r.missing(symbol, closesInput, err) || r.ctx.Err() != nil {
 				return nil, false
 			}
+		}
+	}
+
+	// Whether a company report exists depends on what the symbol is, which
+	// only a series' answer tells.
+	if candles.Type != typeETF {
+		for i, endpoint := range r.inputs.endpoints {
+			if companyReports[endpoint] {
+				document(i)
+			}
+		}
+		wg.Wait()
+		if r.ctx.Err() != nil {
+			return nil, false
 		}
 	}
 
@@ -291,7 +332,7 @@ func (r *run) fetch(symbol string) (data *symbolData, ok bool) {
 		indicators: make(map[condition.Ref]map[time.Time]float64, len(indicators)),
 		fields:     make(map[condition.Ref]float64, len(r.inputs.fields)),
 	}
-	for _, bar := range closes {
+	for _, bar := range candles.Bars {
 		// Today's candle is still being built, and some indicators project
 		// rows into the future; neither is a trading day that has happened.
 		if day := dayOf(bar.Time); day.Before(r.today) {
@@ -300,8 +341,8 @@ func (r *run) fetch(symbol string) (data *symbolData, ok bool) {
 	}
 	for i, ind := range r.inputs.indicators {
 		ref, _ := ind.Ref()
-		byDay := make(map[time.Time]float64, len(indicators[i]))
-		for _, row := range indicators[i] {
+		byDay := make(map[time.Time]float64, len(indicators[i].Rows))
+		for _, row := range indicators[i].Rows {
 			if v, has := row.Values[ind.Output]; has {
 				byDay[dayOf(row.Time)] = v
 			}
@@ -341,22 +382,22 @@ func (r *run) missing(symbol, what string, err error) bool {
 
 // closes returns the symbol's daily candles, reaching back far enough for
 // the window.
-func (r *run) closes(symbol string) ([]twelvedata.Bar, error) {
-	bars, err := r.data.Closes(r.ctx, symbol, r.rows)
-	if err == nil && r.tooShort(len(bars), closedRows(bars, r.today, func(b twelvedata.Bar) time.Time { return b.Time })) {
+func (r *run) closes(symbol string) (twelvedata.Candles, error) {
+	candles, err := r.data.Closes(r.ctx, symbol, r.rows)
+	if err == nil && r.tooShort(len(candles.Bars), closedRows(candles.Bars, r.today, func(b twelvedata.Bar) time.Time { return b.Time })) {
 		return r.data.Closes(r.ctx, symbol, longSeries)
 	}
-	return bars, err
+	return candles, err
 }
 
 // indicator returns the indicator's daily series for the symbol, reaching
 // back far enough for the window.
-func (r *run) indicator(symbol string, ind *condition.Indicator) ([]twelvedata.IndicatorRow, error) {
-	rows, err := r.data.Indicator(r.ctx, symbol, ind, r.rows)
-	if err == nil && r.tooShort(len(rows), closedRows(rows, r.today, func(row twelvedata.IndicatorRow) time.Time { return row.Time })) {
+func (r *run) indicator(symbol string, ind *condition.Indicator) (twelvedata.IndicatorSeries, error) {
+	series, err := r.data.Indicator(r.ctx, symbol, ind, r.rows)
+	if err == nil && r.tooShort(len(series.Rows), closedRows(series.Rows, r.today, func(row twelvedata.IndicatorRow) time.Time { return row.Time })) {
 		return r.data.Indicator(r.ctx, symbol, ind, longSeries)
 	}
-	return rows, err
+	return series, err
 }
 
 // tooShort reports whether a short series of total rows, closed of them
@@ -381,21 +422,26 @@ func closedRows[T any](rows []T, today time.Time, at func(T) time.Time) int {
 	return n
 }
 
-// closesOf returns the candles of the first indicator whose rows carry them:
-// the dates of that series are the symbol's trading days. ok is false when
-// no indicator has candles.
-func closesOf(indicators [][]twelvedata.IndicatorRow) (bars []twelvedata.Bar, ok bool) {
-	for _, rows := range indicators {
-		for _, row := range rows {
+// candlesOf returns the candles of the first indicator whose rows carry
+// them: the dates of that series are the symbol's trading days. enough is
+// false when no indicator has candles, or when those it has do not reach the
+// seed of the window although the API had no more rows to give: the candles
+// themselves may well go further back than the indicator does.
+func (r *run) candlesOf(indicators []twelvedata.IndicatorSeries) (candles twelvedata.Candles, enough bool) {
+	for _, series := range indicators {
+		candles = twelvedata.Candles{Type: series.Type}
+		for _, row := range series.Rows {
 			if row.HasClose {
-				bars = append(bars, twelvedata.Bar{Time: row.Time, Close: row.Close})
+				candles.Bars = append(candles.Bars, twelvedata.Bar{Time: row.Time, Close: row.Close})
 			}
 		}
-		if len(bars) > 0 {
-			return bars, true
+		if len(candles.Bars) == 0 {
+			continue
 		}
+		closed := closedRows(candles.Bars, r.today, func(b twelvedata.Bar) time.Time { return b.Time })
+		return candles, closed >= r.days+1 || len(series.Rows) >= longSeries
 	}
-	return nil, false
+	return candles, false
 }
 
 // evaluate walks the symbol's candles in date order and reports the firings

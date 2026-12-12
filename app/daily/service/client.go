@@ -19,11 +19,11 @@ func FromClient(client *twelvedata.Client) MarketData {
 	return clientData{client: client}
 }
 
-func (d clientData) Closes(ctx context.Context, symbol string, rows int) ([]twelvedata.Bar, error) {
+func (d clientData) Closes(ctx context.Context, symbol string, rows int) (twelvedata.Candles, error) {
 	return d.client.TimeSeries(ctx, twelvedata.Interactive, symbol, condition.DailyInterval, rows)
 }
 
-func (d clientData) Indicator(ctx context.Context, symbol string, ind *condition.Indicator, rows int) ([]twelvedata.IndicatorRow, error) {
+func (d clientData) Indicator(ctx context.Context, symbol string, ind *condition.Indicator, rows int) (twelvedata.IndicatorSeries, error) {
 	params := make([]twelvedata.Param, len(ind.Params))
 	for i, p := range ind.Params {
 		params[i] = twelvedata.Param{Name: p.Name, Value: p.Value}

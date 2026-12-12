@@ -24,6 +24,7 @@ type fakeData struct {
 	closes     map[string][]twelvedata.Bar          // by symbol
 	indicators map[string][]twelvedata.IndicatorRow // by indicatorCall
 	documents  map[string]string                    // by documentCall
+	types      map[string]string                    // by symbol: the instrument type every series reports
 	errs       map[string]error                     // by call, instead of data
 
 	mu    sync.Mutex
@@ -36,6 +37,7 @@ func newFake() *fakeData {
 		closes:     map[string][]twelvedata.Bar{},
 		indicators: map[string][]twelvedata.IndicatorRow{},
 		documents:  map[string]string{},
+		types:      map[string]string{},
 		errs:       map[string]error{},
 		rows:       map[string][]int{},
 	}
@@ -92,35 +94,35 @@ func (f *fakeData) log() []string {
 	return slices.Sorted(slices.Values(f.calls))
 }
 
-func (f *fakeData) Closes(_ context.Context, symbol string, rows int) ([]twelvedata.Bar, error) {
+func (f *fakeData) Closes(_ context.Context, symbol string, rows int) (twelvedata.Candles, error) {
 	call := closesCall(symbol)
 	if err := f.recordSeries(call, rows); err != nil {
-		return nil, err
+		return twelvedata.Candles{}, err
 	}
 	bars, ok := f.closes[symbol]
 	if !ok {
-		return nil, fmt.Errorf("fake has no data for %q", call)
+		return twelvedata.Candles{}, fmt.Errorf("fake has no data for %q", call)
 	}
-	return newest(bars, rows), nil
+	return twelvedata.Candles{Bars: newest(bars, rows), Type: f.types[symbol]}, nil
 }
 
-func (f *fakeData) Indicator(_ context.Context, symbol string, ind *condition.Indicator, rows int) ([]twelvedata.IndicatorRow, error) {
+func (f *fakeData) Indicator(_ context.Context, symbol string, ind *condition.Indicator, rows int) (twelvedata.IndicatorSeries, error) {
 	params := make([]string, len(ind.Params))
 	for i, p := range ind.Params {
 		params[i] = p.Name + "=" + p.Value
 	}
 	call := indicatorCall(symbol, ind.Name, params...)
 	if err := f.recordSeries(call, rows); err != nil {
-		return nil, err
+		return twelvedata.IndicatorSeries{}, err
 	}
 	if ind.Interval != condition.DailyInterval {
-		return nil, fmt.Errorf("fake asked for interval %q in %q", ind.Interval, call)
+		return twelvedata.IndicatorSeries{}, fmt.Errorf("fake asked for interval %q in %q", ind.Interval, call)
 	}
 	series, ok := f.indicators[call]
 	if !ok {
-		return nil, fmt.Errorf("fake has no data for %q", call)
+		return twelvedata.IndicatorSeries{}, fmt.Errorf("fake has no data for %q", call)
 	}
-	return newest(series, rows), nil
+	return twelvedata.IndicatorSeries{Rows: newest(series, rows), Type: f.types[symbol]}, nil
 }
 
 // Document answers ErrNoData for a document the fake was not given, as the

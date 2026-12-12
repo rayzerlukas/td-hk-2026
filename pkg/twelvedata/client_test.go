@@ -110,24 +110,36 @@ func TestClientParsesTimeSeries(t *testing.T) {
 		outputsize       int
 		wantRequest      string
 		want             []Bar
+		wantType         string
 	}{
 		{
 			name: "daily crypto", body: readTestdata(t, "ts_btc.json"),
 			symbol: "BTC/USD", interval: "1day", outputsize: 4,
 			wantRequest: "/time_series?interval=1day&outputsize=4&symbol=BTC%2FUSD",
 			want:        []Bar{{dec(9), 50433.05}, {dec(10), 46920.25}, {dec(11), 46962.88}, {dec(12), 47538.84}},
+			wantType:    "Digital Currency",
 		},
 		{
 			name: "daily stock", body: readTestdata(t, "ts_aapl.json"),
 			symbol: "AAPL", interval: "1day", outputsize: 3,
 			wantRequest: "/time_series?interval=1day&outputsize=3&symbol=AAPL",
 			want:        []Bar{{dec(9), 352.26999}, {dec(10), 341.42999}, {dec(11), 338.64999}},
+			wantType:    "Common Stock",
+		},
+		{
+			name:   "a fund",
+			body:   `{"meta":{"symbol":"SPY","interval":"1day","type":"ETF"},"values":[{"datetime":"2026-12-11","close":"705.28998"}],"status":"ok"}`,
+			symbol: "SPY", interval: "1day", outputsize: 1,
+			wantRequest: "/time_series?interval=1day&outputsize=1&symbol=SPY",
+			want:        []Bar{{dec(11), 705.28998}},
+			wantType:    "ETF",
 		},
 		{
 			name: "intraday asked for in UTC", body: readTestdata(t, "fx_5m_utc.json"),
 			symbol: "EUR/USD", interval: "5min", outputsize: 2,
 			wantRequest: "/time_series?interval=5min&outputsize=2&symbol=EUR%2FUSD&timezone=UTC",
 			want:        []Bar{{utc(2026, 12, 12, 8, 55), 1.07834}, {utc(2026, 12, 12, 9, 0), 1.07833}},
+			wantType:    "Physical Currency",
 		},
 		{
 			name: "rows without a usable time or close are skipped",
@@ -146,8 +158,11 @@ func TestClientParsesTimeSeries(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TimeSeries: %v", err)
 			}
-			if !sameBars(got, tt.want) {
-				t.Errorf("bars = %v, want %v", got, tt.want)
+			if !sameBars(got.Bars, tt.want) {
+				t.Errorf("bars = %v, want %v", got.Bars, tt.want)
+			}
+			if got.Type != tt.wantType {
+				t.Errorf("instrument type = %q, want %q", got.Type, tt.wantType)
 			}
 			if req := f.lastRequest(t); req != tt.wantRequest {
 				t.Errorf("request = %s, want %s", req, tt.wantRequest)
@@ -165,6 +180,7 @@ func TestClientParsesIndicators(t *testing.T) {
 		outputsize             int
 		wantRequest            string
 		want                   []IndicatorRow
+		wantType               string
 	}{
 		{
 			name: "rsi with candles", body: readTestdata(t, "rsi_eth.json"),
@@ -175,6 +191,7 @@ func TestClientParsesIndicators(t *testing.T) {
 				{dec(11), map[string]float64{"rsi": 33.57529}, 1449.66, true},
 				{dec(12), map[string]float64{"rsi": 34.90899}, 1461.81, true},
 			},
+			wantType: "Digital Currency",
 		},
 		{
 			name: "macd has three lines", body: readTestdata(t, "macd_ohlc.json"),
@@ -184,6 +201,7 @@ func TestClientParsesIndicators(t *testing.T) {
 				{dec(11), map[string]float64{"macd": -0.0061874787, "macd_signal": -0.0061794508, "macd_hist": -0.0000080278274}, 1.07826, true},
 				{dec(12), map[string]float64{"macd": -0.0062337638, "macd_signal": -0.0061903134, "macd_hist": -0.000043450372}, 1.07839, true},
 			},
+			wantType: "Physical Currency",
 		},
 		{
 			name: "intraday bbands", body: readTestdata(t, "bbands_ohlc.json"),
@@ -193,6 +211,7 @@ func TestClientParsesIndicators(t *testing.T) {
 				{utc(2026, 12, 12, 11, 20), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078164}, 1.07851, true},
 				{utc(2026, 12, 12, 11, 25), map[string]float64{"upper_band": 1.078628, "middle_band": 1.078396, "lower_band": 1.078165}, 1.07839, true},
 			},
+			wantType: "Physical Currency",
 		},
 		{
 			name: "missing or non-numeric values are absent; future rows are kept",
@@ -230,8 +249,11 @@ func TestClientParsesIndicators(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Indicator: %v", err)
 			}
-			if !sameRows(got, tt.want) {
-				t.Errorf("rows = %v, want %v", got, tt.want)
+			if !sameRows(got.Rows, tt.want) {
+				t.Errorf("rows = %v, want %v", got.Rows, tt.want)
+			}
+			if got.Type != tt.wantType {
+				t.Errorf("instrument type = %q, want %q", got.Type, tt.wantType)
 			}
 			if req := f.lastRequest(t); req != tt.wantRequest {
 				t.Errorf("request = %s, want %s", req, tt.wantRequest)
@@ -393,7 +415,7 @@ func TestClientCache(t *testing.T) {
 		}
 	}
 
-	t.Run("daily series until the next UTC midnight plus a minute", func(t *testing.T) {
+	t.Run("daily series until the next UTC midnight exactly", func(t *testing.T) {
 		f := newCached(t)
 		f.clock.Set(utc(2026, 12, 12, 23, 59))
 		for range 2 {
@@ -408,22 +430,29 @@ func TestClientCache(t *testing.T) {
 		if _, err := f.client.Indicator(ctx, Interactive, "rsi", "ETH/USD", "1day", nil, 3); err != nil {
 			t.Fatal(err)
 		}
-		f.clock.Set(utc(2026, 12, 13, 0, 1).Add(-time.Millisecond))
+		f.clock.Set(utc(2026, 12, 13, 0, 0).Add(-time.Millisecond))
 		if err := daily(f); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.client.Indicator(ctx, Interactive, "rsi", "ETH/USD", "1day", nil, 3); err != nil {
 			t.Fatal(err)
 		}
-		expectRequests(t, f, "just before expiry", 2)
+		expectRequests(t, f, "just before midnight", 2)
+		// From midnight on yesterday's candle counts as closed; the cached
+		// copy has it as it was while open, so it must not be served.
+		f.clock.Set(utc(2026, 12, 13, 0, 0))
+		if err := daily(f); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.client.Indicator(ctx, Interactive, "rsi", "ETH/USD", "1day", nil, 3); err != nil {
+			t.Fatal(err)
+		}
+		expectRequests(t, f, "at midnight", 4)
 		f.clock.Set(utc(2026, 12, 13, 0, 1))
 		if err := daily(f); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.client.Indicator(ctx, Interactive, "rsi", "ETH/USD", "1day", nil, 3); err != nil {
-			t.Fatal(err)
-		}
-		expectRequests(t, f, "at expiry", 4)
+		expectRequests(t, f, "a minute into the day", 4)
 	})
 
 	t.Run("documents for 24 hours", func(t *testing.T) {
@@ -462,7 +491,7 @@ func TestClientCache(t *testing.T) {
 			}
 		}
 		expectRequests(t, f, "two calls each", 2)
-		f.clock.Set(utc(2026, 12, 13, 0, 1))
+		f.clock.Set(utc(2026, 12, 13, 0, 0))
 		if _, err := f.client.TimeSeries(ctx, Interactive, "NOPE", "1day", 4); !errors.Is(err, ErrNoData) {
 			t.Fatalf("unknown symbol the next day: %v, want ErrNoData", err)
 		}
@@ -601,6 +630,64 @@ func TestClientBadRequest(t *testing.T) {
 	})
 }
 
+// Once the API has said 429, the calls that hold a credit and wait for a
+// connection must not be sent after it: each would be refused and, on the
+// real API, counted. Only the calls already on the wire reach the API.
+func TestClientSendsNothingIntoAnExhaustedMinute(t *testing.T) {
+	const calls = 60
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := newClientFixture(t, 100, nil)
+	gate := make(chan struct{})
+	f.api.Set("/time_series", "", tdtest.Answer{Status: 429, Body: tdtest.Exhausted429, Gate: gate})
+
+	results := make(chan error, calls)
+	for i := range calls {
+		go func() {
+			_, err := f.client.TimeSeries(ctx, Interactive, fmt.Sprintf("S%02d", i), "1day", 60)
+			results <- err
+		}()
+	}
+	// Every call has its credit, and as many as there are connections are
+	// on the wire, held there by the gate.
+	eventually(t, "the connections are all in use", func() bool { return f.requests() == defaultMaxInFlight })
+	eventually(t, "every call has a credit", func() bool { return f.limiter.Stats().Used == calls })
+	close(gate)
+
+	eventually(t, "every call waits for the next minute", func() bool { return totalWaiting(f.limiter) == calls })
+	if got := f.requests(); got != defaultMaxInFlight {
+		t.Errorf("%d requests reached the API, want only the %d that were in flight at the first 429", got, defaultMaxInFlight)
+	}
+	if s := f.client.Stats(); s.RateLimited != defaultMaxInFlight {
+		t.Errorf("RateLimited = %d, want %d", s.RateLimited, defaultMaxInFlight)
+	}
+
+	cancel()
+	for range calls {
+		if err := <-results; !errors.Is(err, context.Canceled) {
+			t.Errorf("a call ended with %v, want context.Canceled", err)
+		}
+	}
+}
+
+// An answer that was paid for is cached even when nobody waits for it any
+// more: the next caller must not pay again.
+func TestClientCachesAnAnswerNobodyWaitsFor(t *testing.T) {
+	f := newClientFixture(t, 100, openTestCache(t, t.TempDir()))
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	expires := minute0.Add(time.Hour)
+	f.client.store(gone, "/time_series?symbol=X", []byte(`{"values":[]}`), 200, expires)
+
+	body, status, ok, err := f.client.cache.Get(context.Background(), "/time_series?symbol=X", minute0)
+	if err != nil || !ok || status != 200 || string(body) != `{"values":[]}` {
+		t.Errorf("cache.Get = (%q, %d, %v, %v), want the stored answer", body, status, ok, err)
+	}
+	if logs := f.logs.String(); strings.Contains(logs, "cache write failed") {
+		t.Errorf("the cache write failed:\n%s", logs)
+	}
+}
+
 // TestClientWaitsOutA429 checks that a 429 stops all requests until one
 // second into the next minute, then the call succeeds without having been
 // retried in between.
@@ -690,8 +777,8 @@ func TestClientMergesIdenticalCalls(t *testing.T) {
 	for range others {
 		go func() {
 			bars, err := f.client.TimeSeries(context.Background(), Interactive, "BTC/USD", "1day", 4)
-			if err == nil && len(bars) != 4 {
-				err = fmt.Errorf("got %d bars, want 4", len(bars))
+			if err == nil && len(bars.Bars) != 4 {
+				err = fmt.Errorf("got %d bars, want 4", len(bars.Bars))
 			}
 			results <- err
 		}()

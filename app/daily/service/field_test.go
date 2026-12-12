@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/rayzerlukas/td-hk-2026/app/rule/condition"
@@ -195,10 +196,16 @@ func TestFields(t *testing.T) {
 			"X", priceOr(field("x.nope", "gte", "x.nada")), []float64{5, 11}, 30, []string{"X 2026-12-11"}},
 		{"a missing field keeps an all shut", "X", priceAnd(field("x.nope", "gte", "x.nada")), []float64{5, 11}, 30, []string{}},
 
-		// SPY is an ETF: the API has no earnings for it.
-		{"the endpoint has nothing for the symbol", "SPY", surpriseAny, []float64{5, 11}, 30, []string{}},
-		{"nothing for the symbol, any with the price", "SPY", priceOr(surpriseAny), []float64{5, 11}, 30, []string{"SPY 2026-12-11"}},
-		{"nothing for the symbol, all with the price", "SPY", priceAnd(surpriseAny), []float64{5, 11}, 30, []string{}},
+		// The API has no earnings for a currency pair.
+		{"the endpoint has nothing for the symbol", "EUR/USD", surpriseAny, []float64{5, 11}, 30, []string{}},
+		{"nothing for the symbol, any with the price", "EUR/USD", priceOr(surpriseAny), []float64{5, 11}, 30, []string{"EUR/USD 2026-12-11"}},
+		{"nothing for the symbol, all with the price", "EUR/USD", priceAnd(surpriseAny), []float64{5, 11}, 30, []string{}},
+
+		// SPY is a fund. The API answers /earnings for it, but a fund has no
+		// reports of its own: the path does not exist for it.
+		{"a company report of a fund does not exist", "SPY", surpriseAny, []float64{5, 11}, 30, []string{}},
+		{"a fund, any with the price", "SPY", priceOr(surpriseAny), []float64{5, 11}, 30, []string{"SPY 2026-12-11"}},
+		{"a fund, all with the price", "SPY", priceAnd(surpriseAny), []float64{5, 11}, 30, []string{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -206,7 +213,9 @@ func TestFields(t *testing.T) {
 			fake.closes[tt.symbol] = candles(lastClosed, tt.closes...)
 			fake.documents[documentCall("statistics", "AAPL")] = string(statistics)
 			fake.documents[documentCall("x", "X")] = doc
-			fake.errs[documentCall("earnings", "SPY")] = twelvedata.ErrNoData
+			fake.errs[documentCall("earnings", "EUR/USD")] = twelvedata.ErrNoData
+			fake.types["SPY"] = "ETF"
+			fake.documents[documentCall("earnings", "SPY")] = spyEarnings
 			got := backtest(t, newService(fake), []string{tt.symbol}, tt.cond, tt.days)
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("fired %v, want %v", got, tt.want)
@@ -234,6 +243,123 @@ func TestFields(t *testing.T) {
 		want := map[string]float64{"price": 11, "earnings.earnings.0.surprise_prc": 3.6}
 		if !maps.Equal(firings[0].Values, want) {
 			t.Errorf("values = %v, want %v", firings[0].Values, want)
+		}
+	})
+}
+
+// spyEarnings is what the API answered for /earnings?symbol=SPY on
+// 2026-12-12, cut to two rows: reports that are not the fund's own.
+const spyEarnings = `{"meta": {"symbol": "SPY", "name": "State Street SPDR S&P 500 ETF Trust"}, "earnings": [
+	{"date": "2026-07-29", "eps_estimate": 1.19, "eps_actual": 1.35, "difference": 0.16, "surprise_prc": 13.45},
+	{"date": "2026-07-20", "eps_estimate": 0.34, "eps_actual": 0.36, "difference": 0.02, "surprise_prc": 5.88}], "status": "ok"}`
+
+// A fund has no company reports. The API returns some for it all the same,
+// so the service must not even ask: for an ETF the fields of those endpoints
+// do not exist, while everything else is fetched as for a stock.
+func TestFundsHaveNoCompanyReports(t *testing.T) {
+	const (
+		surpriseAbove0   = `{"left": {"field": "earnings.earnings.0.surprise_prc"}, "op": "gt", "right": {"value": 0}}`
+		peAbove0         = `{"left": {"field": "statistics.valuations_metrics.trailing_pe"}, "op": "gt", "right": {"value": 0}}`
+		priceCrossesDown = `{"left": {"price": {}}, "op": "crosses_below", "right": {"value": 10}}`
+	)
+	anyOf := func(conds ...string) string { return `{"any": [` + strings.Join(conds, ", ") + `]}` }
+	allOf := func(conds ...string) string { return `{"all": [` + strings.Join(conds, ", ") + `]}` }
+
+	// The price crosses below 10 on 12-08 and 12-10; 12-06 is the seed.
+	closes := []float64{11, 11, 5, 11, 5, 5}
+	crossings := []string{"X 2026-12-08", "X 2026-12-10"}
+	newFake := func(instrument string) *fakeData {
+		fake := newFake()
+		fake.types["X"] = instrument
+		fake.closes["X"] = candles(lastClosed, closes...)
+		fake.indicators[rsiCall] = series(lastClosed, "rsi", 50, 50, 20, 50, 20, 20)
+		fake.documents[documentCall("earnings", "X")] = spyEarnings
+		fake.documents[documentCall("statistics", "X")] = `{"statistics": {"valuations_metrics": {"trailing_pe": 27.5}}}`
+		for _, endpoint := range []string{"income_statement", "balance_sheet", "cash_flow"} {
+			fake.documents[documentCall(endpoint, "X")] = `{"` + endpoint + `": [{"sales": 1}]}`
+		}
+		return fake
+	}
+
+	tests := []struct {
+		name       string
+		instrument string
+		cond       string
+		days       int
+		want       []string
+		calls      []string
+	}{
+		{"fund: any with a crossing fires on the crossings",
+			"ETF", anyOf(surpriseAbove0, priceCrossesDown), 5, crossings, []string{"closes X"}},
+		{"fund: all with a crossing never fires",
+			"ETF", allOf(surpriseAbove0, priceCrossesDown), 5, []string{}, []string{"closes X"}},
+		{"fund: the field alone never fires, the type comes with the closes",
+			"ETF", surpriseAbove0, 30, []string{}, []string{"closes X"}},
+		{"fund: the type comes with an indicator, without a call for the closes",
+			"ETF", anyOf(surpriseAbove0, rsiBelow30), 5, crossings, []string{rsiCall}},
+		{"fund: statistics are its own and still resolve",
+			"ETF", allOf(peAbove0, priceCrossesDown), 5, crossings, []string{"closes X", "document statistics X"}},
+		{"fund: statistics are fetched, the report next to them is not",
+			"ETF", allOf(peAbove0, anyOf(surpriseAbove0, priceCrossesDown)), 5, crossings, []string{"closes X", "document statistics X"}},
+
+		// The document says the surprise is positive on every day, so the
+		// any is true since before the window and has nothing to fire on.
+		{"stock: any with a crossing uses the document",
+			"Common Stock", anyOf(surpriseAbove0, priceCrossesDown), 5, []string{}, []string{"closes X", "document earnings X"}},
+		{"stock: all with a crossing fires on the crossings",
+			"Common Stock", allOf(surpriseAbove0, priceCrossesDown), 5, crossings, []string{"closes X", "document earnings X"}},
+		{"stock: the field alone fires where the series starts",
+			"Common Stock", surpriseAbove0, 30, []string{"X 2026-12-06"}, []string{"closes X", "document earnings X"}},
+		{"stock: the type comes with an indicator",
+			"Common Stock", allOf(surpriseAbove0, rsiBelow30), 5, crossings, []string{"document earnings X", rsiCall}},
+		{"a series without a type is not a fund",
+			"", allOf(surpriseAbove0, priceCrossesDown), 5, crossings, []string{"closes X", "document earnings X"}},
+		{"a currency is asked like a stock; the API says what it has",
+			"Physical Currency", allOf(surpriseAbove0, priceCrossesDown), 5, crossings, []string{"closes X", "document earnings X"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFake(tt.instrument)
+			if got := backtest(t, newService(fake), []string{"X"}, tt.cond, tt.days); !slices.Equal(got, tt.want) {
+				t.Errorf("fired %v, want %v", got, tt.want)
+			}
+			if got := fake.log(); !slices.Equal(got, tt.calls) {
+				t.Errorf("calls = %v, want %v", got, tt.calls)
+			}
+		})
+	}
+
+	for endpoint := range companyReports {
+		t.Run("fund: "+endpoint+" is not asked", func(t *testing.T) {
+			cond := `{"left": {"field": "` + endpoint + `.` + endpoint + `.0.sales"}, "op": "gt", "right": {"value": 0}}`
+			if endpoint == "earnings" {
+				cond = surpriseAbove0
+			}
+			fund := newFake("ETF")
+			if got := backtest(t, newService(fund), []string{"X"}, allOf(cond, priceCrossesDown), 5); len(got) != 0 {
+				t.Errorf("fund: fired %v, want nothing", got)
+			}
+			if got := fund.log(); !slices.Equal(got, []string{"closes X"}) {
+				t.Errorf("fund: calls = %v, want only the closes", got)
+			}
+			stock := newFake("Common Stock")
+			if got := backtest(t, newService(stock), []string{"X"}, allOf(cond, priceCrossesDown), 5); !slices.Equal(got, crossings) {
+				t.Errorf("stock: fired %v, want %v", got, crossings)
+			}
+		})
+	}
+
+	t.Run("one rule on a fund and a stock", func(t *testing.T) {
+		fake := newFake("ETF")
+		fake.types["S"] = "Common Stock"
+		fake.closes["S"] = candles(lastClosed, closes...)
+		fake.documents[documentCall("earnings", "S")] = spyEarnings
+		got := backtest(t, newService(fake), []string{"X", "S"}, allOf(surpriseAbove0, priceCrossesDown), 5)
+		if want := []string{"S 2026-12-08", "S 2026-12-10"}; !slices.Equal(got, want) {
+			t.Errorf("fired %v, want %v", got, want)
+		}
+		if got, want := fake.log(), []string{"closes S", "closes X", "document earnings S"}; !slices.Equal(got, want) {
+			t.Errorf("calls = %v, want %v", got, want)
 		}
 	})
 }

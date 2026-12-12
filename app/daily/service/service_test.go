@@ -236,7 +236,7 @@ func TestSymbols(t *testing.T) {
 		fake := newFake()
 		fake.indicators["indicator A rsi(time_period=14)"] = series(lastClosed, "rsi", 50, 20)
 		fake.errs["indicator NOPE rsi(time_period=14)"] = noData
-		got := backtest(t, newService(fake), []string{"NOPE", "A"}, rsiBelow30, 30)
+		got := backtest(t, newService(fake), []string{"NOPE", "A"}, rsiBelow30, 1)
 		if want := []string{"A 2026-12-11"}; !slices.Equal(got, want) {
 			t.Errorf("fired %v, want %v", got, want)
 		}
@@ -316,7 +316,7 @@ func TestFailures(t *testing.T) {
 		fake := newFake()
 		fake.indicators["indicator A rsi(time_period=14)"] = series(lastClosed, "rsi", 50, 20)
 		fake.errs["indicator B rsi(time_period=14)"] = fmt.Errorf("request /rsi: %w", &twelvedata.APIError{Code: 400, Message: "bad period"})
-		_, err := newService(fake).Backtest(context.Background(), []string{"A", "B"}, parse(t, rsiBelow30), 30)
+		_, err := newService(fake).Backtest(context.Background(), []string{"A", "B"}, parse(t, rsiBelow30), 1)
 		var apiErr *twelvedata.APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != 400 || apiErr.Message != "bad period" {
 			t.Errorf("Backtest error = %v, want the *twelvedata.APIError 400", err)
@@ -422,7 +422,8 @@ func TestFetchesOnlyWhatTheConditionNeeds(t *testing.T) {
 			fake.closes["X"] = candles(lastClosed, 5, 11)
 			fake.indicators[rsiCall] = series(lastClosed, "rsi", 50, 20)
 			fake.indicators["indicator X sma(time_period=20)"] = series(lastClosed, "sma", 200, 200)
-			backtest(t, newService(fake), []string{"X"}, tt.cond, 30)
+			// One day and its seed: both series are long enough for that.
+			backtest(t, newService(fake), []string{"X"}, tt.cond, 1)
 			if got := fake.log(); !slices.Equal(got, tt.want) {
 				t.Errorf("calls = %v, want %v", got, tt.want)
 			}
@@ -468,7 +469,7 @@ func TestIndicatorWithoutValueOnADate(t *testing.T) {
 		fake.indicators[smaCall] = []twelvedata.IndicatorRow{
 			{Time: date("2026-12-11"), Close: 100, HasClose: true, Values: map[string]float64{"sma": 7}},
 		}
-		if got := backtest(t, newService(fake), []string{"X"}, cond, 3); len(got) != 0 {
+		if got := backtest(t, newService(fake), []string{"X"}, cond, 2); len(got) != 0 {
 			t.Errorf("fired %v, want nothing", got)
 		}
 	})
@@ -520,24 +521,25 @@ func TestIndicatorOutputs(t *testing.T) {
 	tests := []struct {
 		name      string
 		indicator string
+		days      int // all the fake's rows but the first, which is the seed
 		want      string
 		label     string
 		value     float64
 	}{
 		{"macd without output reads macd", `{"name": "macd", "interval": "1day"}`,
-			"X 2026-12-09", "macd(1day)", 2},
+			3, "X 2026-12-09", "macd(1day)", 2},
 		{"macd with output macd", `{"name": "macd", "interval": "1day", "output": "macd"}`,
-			"X 2026-12-09", "macd(1day)", 2},
+			3, "X 2026-12-09", "macd(1day)", 2},
 		{"macd_signal", `{"name": "macd", "interval": "1day", "output": "macd_signal"}`,
-			"X 2026-12-10", "macd.macd_signal(1day)", 3},
+			3, "X 2026-12-10", "macd.macd_signal(1day)", 3},
 		{"macd_hist", `{"name": "macd", "interval": "1day", "output": "macd_hist"}`,
-			"X 2026-12-11", "macd.macd_hist(1day)", 4},
+			3, "X 2026-12-11", "macd.macd_hist(1day)", 4},
 		{"bbands without output reads upper_band", `{"name": "bbands", "interval": "1day", "time_period": 20}`,
-			"X 2026-12-11", "bbands.upper_band(1day,time_period=20)", 110},
+			1, "X 2026-12-11", "bbands.upper_band(1day,time_period=20)", 110},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			firings, err := svc.Backtest(context.Background(), []string{"X"}, parse(t, positive(tt.indicator)), 30)
+			firings, err := svc.Backtest(context.Background(), []string{"X"}, parse(t, positive(tt.indicator)), tt.days)
 			if err != nil {
 				t.Fatalf("Backtest error: %v", err)
 			}
@@ -553,7 +555,7 @@ func TestIndicatorOutputs(t *testing.T) {
 	t.Run("two lines of one indicator in one rule", func(t *testing.T) {
 		const cond = `{"left": {"indicator": {"name": "macd", "interval": "1day"}}, "op": "crosses_above",
 			"right": {"indicator": {"name": "macd", "interval": "1day", "output": "macd_signal"}}}`
-		got := backtest(t, svc, []string{"X"}, cond, 30)
+		got := backtest(t, svc, []string{"X"}, cond, 3)
 		if want := []string{"X 2026-12-09"}; !slices.Equal(got, want) {
 			t.Errorf("fired %v, want %v", got, want)
 		}
@@ -565,10 +567,10 @@ func TestIndicatorOutputs(t *testing.T) {
 // and closes come from another indicator of the rule, or from the closes.
 func TestIndicatorsWithoutCandles(t *testing.T) {
 	const (
-		kijunAbove0 = `{"left": {"indicator": {"name": "ichimoku", "interval": "1day", "output": "kijun_sen"}}, "op": "gt", "right": {"value": 0}}`
-		vwapAbove0  = `{"left": {"indicator": {"name": "vwap", "interval": "1day"}}, "op": "gt", "right": {"value": 0}}`
-		// The close in sma's rows is 100.
+		kijunAbove0  = `{"left": {"indicator": {"name": "ichimoku", "interval": "1day", "output": "kijun_sen"}}, "op": "gt", "right": {"value": 0}}`
+		vwapAbove0   = `{"left": {"indicator": {"name": "vwap", "interval": "1day"}}, "op": "gt", "right": {"value": 0}}`
 		smaBelow1000 = `{"left": {"indicator": {"name": "sma", "interval": "1day", "time_period": 20}}, "op": "lt", "right": {"value": 1000}}`
+		priceAbove99 = `{"left": {"price": {}}, "op": "gt", "right": {"value": 99}}`
 
 		ichimokuCall = "indicator X ichimoku()"
 		vwapCall     = "indicator X vwap()"
@@ -591,7 +593,13 @@ func TestIndicatorsWithoutCandles(t *testing.T) {
 		fake.closes["X"] = closes
 		fake.indicators[ichimokuCall] = ichimoku
 		fake.indicators[vwapCall] = withoutCandles(series("2026-12-12", "vwap", 7, 7, 7, 7, 7, 7, 7, 7, 7))
-		fake.indicators[smaCall] = series("2026-12-12", "sma", 9, 9, 9, 9, 9, 9, 9, 9, 9)
+		// sma's rows carry candles of their own: the close is 100 on every
+		// other day, which the symbol's closes above never reach.
+		sma := series("2026-12-12", "sma", 9, 9, 9, 9, 9, 9, 9, 9, 9)
+		for i := range sma {
+			sma[i].Close = float64(5 + 95*(i%2))
+		}
+		fake.indicators[smaCall] = sma
 		return fake
 	}
 
@@ -614,12 +622,14 @@ func TestIndicatorsWithoutCandles(t *testing.T) {
 		{"ichimoku alone, the series starts inside the window",
 			kijunAbove0, 30, []string{"X 2026-12-04"}, []string{"closes X", ichimokuCall}},
 
-		// sma's rows have candles (close 100), so they are the trading days
-		// and the price; the closes are never asked for.
+		// sma's rows have candles, so they are the trading days and the
+		// price; the closes are never asked for.
 		{"one without candles and one with: the axis is the one with",
-			all(kijunAbove0, smaBelow1000, `{"left": {"price": {}}, "op": "gt", "right": {"value": 99}}`),
-			30, []string{"X 2026-12-04"}, []string{ichimokuCall, smaCall}},
-		{"the one with candles first", all(smaBelow1000, kijunAbove0), 30, []string{"X 2026-12-04"}, []string{ichimokuCall, smaCall}},
+			all(kijunAbove0, smaBelow1000, priceAbove99), 7,
+			[]string{"X 2026-12-05", "X 2026-12-07", "X 2026-12-09", "X 2026-12-11"}, []string{ichimokuCall, smaCall}},
+		{"the one with candles first",
+			all(smaBelow1000, priceAbove99, kijunAbove0), 7,
+			[]string{"X 2026-12-05", "X 2026-12-07", "X 2026-12-09", "X 2026-12-11"}, []string{ichimokuCall, smaCall}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -686,8 +696,8 @@ func TestSeriesLength(t *testing.T) {
 			{1, 60}, {30, 60}, {58, 60}, {59, 400}, {60, 400}, {365, 400},
 		} {
 			fake := newFake()
-			fake.closes["X"] = candles(lastClosed, 5, 11)
-			fake.indicators[rsiCall] = series(lastClosed, "rsi", 50, 20)
+			fake.closes["X"] = candles(lastClosed, repeat(500, 5, 11)...)
+			fake.indicators[rsiCall] = series(lastClosed, "rsi", repeat(500, 50, 20)...)
 			backtest(t, newService(fake), []string{"X"}, priceAbove10, tt.days)
 			backtest(t, newService(fake), []string{"X"}, rsiBelow30, tt.days)
 			if got := fake.asked(closesCall("X")); !slices.Equal(got, []int{tt.want}) {
@@ -750,6 +760,58 @@ func TestSeriesLength(t *testing.T) {
 		backtest(t, newService(fake), []string{"X"}, priceAbove10, 30)
 		if got := fake.asked(closesCall("X")); !slices.Equal(got, []int{60}) {
 			t.Errorf("closes asked for with %v rows, want [60]", got)
+		}
+	})
+}
+
+// An indicator starts later than the candles do, by its period. On a young
+// symbol, or with a long period, its rows are fewer than the window: the
+// trading days then come from the closes, so that a price condition still
+// sees every day of the window.
+func TestWindowIsNotCutToTheIndicator(t *testing.T) {
+	const priceOrRSI = `{"any": [` + priceAbove10 + `, ` + rsiBelow30 + `]}`
+	// 60 closed candles; the price is above 10 on every fourth day.
+	closes := candles(lastClosed, repeat(60, 5, 5, 5, 11)...)
+	fake := newFake()
+	fake.closes["X"] = closes
+	// The indicator has only the last 12 rows, with the same candles; it is
+	// below 30 once, on 12-05, a day the price is not above 10.
+	rsi := series(lastClosed, "rsi", 50, 50, 50, 50, 50, 20, 50, 50, 50, 50, 50, 50)
+	for i := range rsi {
+		rsi[i].Close = closes[len(closes)-len(rsi)+i].Close
+	}
+	fake.indicators[rsiCall] = rsi
+
+	got := backtest(t, newService(fake), []string{"X"}, priceOrRSI, 30)
+	want := []string{
+		"X 2026-11-13", "X 2026-11-17", "X 2026-11-21", "X 2026-11-25", "X 2026-11-29", "X 2026-12-03",
+		"X 2026-12-05", "X 2026-12-07", "X 2026-12-11",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("fired %v\nwant  %v", got, want)
+	}
+	if got, want := fake.log(), []string{"closes X", rsiCall}; !slices.Equal(got, want) {
+		t.Errorf("calls = %v, want %v", got, want)
+	}
+
+	t.Run("a window the indicator covers needs no closes", func(t *testing.T) {
+		fake := newFake()
+		fake.indicators[rsiCall] = rsi
+		got := backtest(t, newService(fake), []string{"X"}, priceOrRSI, 11)
+		if want := []string{"X 2026-12-03", "X 2026-12-05", "X 2026-12-07", "X 2026-12-11"}; !slices.Equal(got, want) {
+			t.Errorf("fired %v, want %v", got, want)
+		}
+		if got, want := fake.log(), []string{rsiCall}; !slices.Equal(got, want) {
+			t.Errorf("calls = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the symbol has no closes either", func(t *testing.T) {
+		fake := newFake()
+		fake.indicators[rsiCall] = rsi
+		fake.errs[closesCall("X")] = twelvedata.ErrNoData
+		if got := backtest(t, newService(fake), []string{"X"}, priceOrRSI, 30); len(got) != 0 {
+			t.Errorf("fired %v, want nothing", got)
 		}
 	})
 }

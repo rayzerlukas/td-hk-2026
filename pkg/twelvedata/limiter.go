@@ -115,13 +115,15 @@ func NewLimiter(cfg LimiterConfig) *Limiter {
 	return l
 }
 
-// Acquire blocks until one credit is granted to class, or ctx ends.
-func (l *Limiter) Acquire(ctx context.Context, class Class) error {
+// Acquire blocks until one credit is granted to class, or ctx ends. It
+// returns the minute the credit belongs to: the credit is good for a request
+// sent in that minute, see Usable.
+func (l *Limiter) Acquire(ctx context.Context, class Class) (minute time.Time, err error) {
 	if class < 0 || class >= numClasses {
-		return fmt.Errorf("twelvedata: unknown request class %d", int(class))
+		return time.Time{}, fmt.Errorf("twelvedata: unknown request class %d", int(class))
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	w := &waiter{class: class, ready: make(chan struct{})}
 	l.mu.Lock()
@@ -133,13 +135,13 @@ func (l *Limiter) Acquire(ctx context.Context, class Class) error {
 		if err := ctx.Err(); err != nil {
 			l.leave(w)
 			l.mu.Unlock()
-			return err
+			return time.Time{}, err
 		}
 		now := l.now()
 		l.dispatch(now)
 		if w.granted {
 			l.mu.Unlock()
-			return nil
+			return w.minute, nil
 		}
 		// Nothing frees a credit before the next minute or the end of a
 		// pause, except a cancelled grant, and that is handed on directly.
@@ -152,6 +154,18 @@ func (l *Limiter) Acquire(ctx context.Context, class Class) error {
 		}
 		l.mu.Lock()
 	}
+}
+
+// Usable reports whether a credit granted in minute may still be spent: its
+// minute has not ended, and no 429 has stopped the spending since. A request
+// can wait for a connection after its credit was granted; one sent into the
+// next minute would spend that minute's budget unseen, and one sent after a
+// 429 would be refused for certain.
+func (l *Limiter) Usable(minute time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	return now.UTC().Truncate(time.Minute).Equal(minute) && !now.Before(l.pausedUntil)
 }
 
 // Observe aligns the limiter with the credit counters of an API response.

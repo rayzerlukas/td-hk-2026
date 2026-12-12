@@ -65,7 +65,7 @@ func (g *grantLog) waitCtx(ctx context.Context, class Class, label string) {
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
-		err := g.l.Acquire(ctx, class)
+		_, err := g.l.Acquire(ctx, class)
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if err != nil {
@@ -99,7 +99,7 @@ func mustAcquire(t *testing.T, l *Limiter, class Class, n int) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	for i := range n {
-		if err := l.Acquire(ctx, class); err != nil {
+		if _, err := l.Acquire(ctx, class); err != nil {
 			t.Fatalf("Acquire %d of %d: %v", i+1, n, err)
 		}
 	}
@@ -209,7 +209,7 @@ func TestLimiterObserve(t *testing.T) {
 		mustAcquire(t, l, Interactive, 3)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
-		if err := l.Acquire(ctx, Interactive); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := l.Acquire(ctx, Interactive); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Acquire over the corrected budget = %v, want to wait", err)
 		}
 	})
@@ -284,14 +284,14 @@ func TestLimiterCancelledWaiterTakesNoCredit(t *testing.T) {
 	mustAcquire(t, l, Background, 1)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel2()
-	if err := l.Acquire(ctx2, Interactive); err == nil {
+	if _, err := l.Acquire(ctx2, Interactive); err == nil {
 		t.Error("a third credit was granted in a minute of two")
 	}
 }
 
 func TestLimiterRejectsUnknownClass(t *testing.T) {
 	l, _ := newTestLimiter(10, nil)
-	if err := l.Acquire(context.Background(), Class(7)); err == nil {
+	if _, err := l.Acquire(context.Background(), Class(7)); err == nil {
 		t.Error("Acquire with an unknown class succeeded")
 	}
 }
@@ -327,7 +327,7 @@ func TestLimiterStress(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := l.Acquire(ctx, class)
+			_, err := l.Acquire(ctx, class)
 			mu.Lock()
 			defer mu.Unlock()
 			finished++

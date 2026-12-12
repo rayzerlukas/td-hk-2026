@@ -85,17 +85,18 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 		credits   webcontroller.CreditSource
 	)
 	if cfg.TwelveDataAPIKey != "" {
-		cache, err = twelvedata.NewSQLiteCache(cfg.DataDir)
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open Twelve Data cache in %s: %w", cfg.DataDir, err), db.Close())
-		}
-		client := twelvedata.NewClient(twelvedata.ClientConfig{
+		clientCfg := twelvedata.ClientConfig{
 			BaseURL: restURL,
 			APIKey:  cfg.TwelveDataAPIKey,
 			Limiter: twelvedata.NewLimiter(twelvedata.DefaultLimiterConfig(cfg.CreditsPerMinute)),
-			Cache:   cache,
 			Logger:  log,
-		})
+		}
+		// Set only when there is a cache: a nil pointer in the interface
+		// would read as a cache to the client.
+		if cache = openCache(cfg.DataDir, log); cache != nil {
+			clientCfg.Cache = cache
+		}
+		client := twelvedata.NewClient(clientCfg)
 		backtests = dailyservice.New(dailyservice.FromClient(client), time.Now, log)
 		credits = client
 	} else {
@@ -156,6 +157,29 @@ func newWithTwelveData(cfg config.Config, log *slog.Logger, streamURL, restURL s
 
 	a.router = r
 	return a, nil
+}
+
+// openCache opens the Twelve Data cache in dir. The cache only saves
+// credits, so it must never keep the engine from starting: a cache that
+// cannot be opened, such as a file damaged by a full disk, is deleted and
+// created afresh, and if that fails too the engine runs without one and nil
+// is returned.
+func openCache(dir string, log *slog.Logger) *twelvedata.SQLiteCache {
+	cache, err := twelvedata.NewSQLiteCache(dir)
+	if err == nil {
+		return cache
+	}
+	log.Warn("Twelve Data cache cannot be opened; deleting it and starting an empty one", "dir", dir, "error", err)
+	if err := twelvedata.RemoveSQLiteCache(dir); err != nil {
+		log.Error("Twelve Data cache cannot be deleted; running without a cache, every call costs a credit", "dir", dir, "error", err)
+		return nil
+	}
+	cache, err = twelvedata.NewSQLiteCache(dir)
+	if err != nil {
+		log.Error("Twelve Data cache cannot be created; running without a cache, every call costs a credit", "dir", dir, "error", err)
+		return nil
+	}
+	return cache
 }
 
 // Handler returns the HTTP handler with its middleware chain and all routes.
