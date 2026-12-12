@@ -1,6 +1,6 @@
-// Package storage opens the engine's SQLite database so that a single writer
+// Package storage opens the engine's SQLite databases so that a single writer
 // and concurrent readers never get in each other's way, and so that a kill -9
-// leaves it at the last committed transaction.
+// leaves each at its last committed transaction.
 package storage
 
 import (
@@ -25,7 +25,7 @@ const (
 	readerConns = 4
 )
 
-// DB is the engine's database: one connection for writing, a small pool for reading.
+// DB is one SQLite database file: one connection for writing, a small pool for reading.
 type DB struct {
 	writer *sql.DB
 	reader *sql.DB
@@ -34,10 +34,18 @@ type DB struct {
 // Open opens (creating if needed) <dir>/engine.db, applies pragmas and migrations.
 // It creates dir if it does not exist.
 func Open(dir string) (*DB, error) {
+	return OpenFile(dir, fileName, migrations)
+}
+
+// OpenFile opens (creating if needed) <dir>/<file> with the same pragmas and
+// handles as Open and brings it to len(steps) with the given migrations. A
+// second file lets a component write without ever waiting for, or delaying,
+// the engine's commits, because SQLite locks per file.
+func OpenFile(dir, file string, steps []string) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
-	path, err := filepath.Abs(filepath.Join(dir, fileName))
+	path, err := filepath.Abs(filepath.Join(dir, file))
 	if err != nil {
 		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
@@ -51,7 +59,7 @@ func Open(dir string) (*DB, error) {
 	writer.SetMaxOpenConns(1)
 
 	ctx := context.Background()
-	if _, err := migrate(ctx, writer, migrations); err != nil {
+	if _, err := migrate(ctx, writer, steps); err != nil {
 		return nil, errors.Join(err, writer.Close())
 	}
 
