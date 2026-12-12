@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Alert engine</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="/assets/icon.svg" alt="" width="22" height="22">
+      <span>Alert engine</span>
+    </div>
+    <div class="engine" id="engine" role="status" aria-label="Engine state">
+      <span class="pill" id="engine-stream"><span class="dot" data-state="unknown"></span><span class="pill-text">Checking the engine</span></span>
+      <span class="pill" id="engine-credits"><span class="pill-text">Credits</span></span>
+    </div>
+    <div class="who">
+      <a class="quiet-link" href="/openapi.json" target="_blank" rel="noopener" title="The API this page uses, as OpenAPI 3.1">API</a>
+      <span class="who-label" id="user-label">Trader</span>
+      <button type="button" class="user" id="user-button" aria-labelledby="user-label user-button" title="Change the user id. Rules and alerts belong to it."></button>
+      <form class="user-form" id="user-form" hidden>
+        <input id="user-input" type="text" autocomplete="off" spellcheck="false" maxlength="64" aria-labelledby="user-label">
+        <button type="submit" class="small">Switch</button>
+        <button type="button" class="small quiet" id="user-new" title="Start as a new trader with a generated id">New</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card builder" id="builder" aria-labelledby="builder-title">
+      <div class="card-head">
+        <h2 id="builder-title">New rule</h2>
+        <div class="templates" id="templates" role="group" aria-label="Start from a template"></div>
+      </div>
+      <p class="load-state" id="builder-loading">Loading the rule language</p>
+      <form id="rule-form" novalidate hidden>
+        <fieldset id="rule-fields">
+          <div class="builder-grid">
+            <div class="builder-main" id="builder-visual">
+              <div class="field-row" data-path="name">
+                <label for="rule-name">Name</label>
+                <div class="field-body">
+                  <input id="rule-name" type="text" autocomplete="off" maxlength="200" placeholder="Optional, e.g. BTC breakout">
+                  <p class="row-error" hidden></p>
+                </div>
+              </div>
+              <div class="field-row" data-path="symbols">
+                <label for="symbol-input">Symbols</label>
+                <div class="field-body">
+                  <div class="chips" id="symbols">
+                    <input id="symbol-input" type="text" list="symbol-list" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="Type a symbol, Enter adds it">
+                  </div>
+                  <datalist id="symbol-list"></datalist>
+                  <datalist id="field-list"></datalist>
+                  <p class="row-error" hidden></p>
+                </div>
+              </div>
+              <div class="condition" id="condition"></div>
+            </div>
+            <div class="builder-json" id="builder-json">
+              <div class="json-head">
+                <span class="json-title" id="json-title">Request body</span>
+                <button type="button" class="small quiet" id="json-copy">Copy</button>
+                <button type="button" class="small" id="json-toggle">Edit as JSON</button>
+              </div>
+              <pre class="json-preview" id="json-preview" tabindex="0" aria-labelledby="json-title"></pre>
+              <div class="json-editor" id="json-editor" hidden>
+                <div class="json-mark" id="json-mark" hidden></div>
+                <textarea id="json-text" spellcheck="false" autocomplete="off" aria-labelledby="json-title"></textarea>
+              </div>
+              <p class="row-error" id="json-error" hidden></p>
+            </div>
+          </div>
+          <div class="outcome">
+            <p class="summary" id="summary"></p>
+            <p class="kind-line" id="kind-line"></p>
+          </div>
+          <p class="form-error" id="form-error" role="alert" hidden></p>
+          <div class="actions">
+            <button type="submit" class="primary" id="save">Create rule</button>
+            <button type="button" id="backtest-first">Backtest 30 days first</button>
+            <button type="button" class="quiet" id="reset">Clear</button>
+            <span class="hint" id="actions-hint"></span>
+          </div>
+        </fieldset>
+        <div class="draft" id="draft" hidden></div>
+      </form>
+    </section>
+
+    <section class="card feed" id="feed" aria-labelledby="feed-title">
+      <div class="card-head">
+        <h2 id="feed-title">Fired</h2>
+        <span class="count" id="feed-count"></span>
+        <span class="live" id="feed-live" title="The feed asks the engine for new alerts every two seconds"><span class="dot" data-state="unknown"></span><span id="feed-live-text">Connecting</span></span>
+      </div>
+      <div class="filters">
+        <label class="filter"><span>Rule</span><select id="filter-rule"></select></label>
+        <label class="filter"><span>Symbol</span><select id="filter-symbol"></select></label>
+      </div>
+      <div class="feed-list" id="feed-list" aria-live="polite"></div>
+    </section>
+
+    <section class="card rules" id="rules" aria-labelledby="rules-title">
+      <div class="card-head">
+        <h2 id="rules-title">Active rules</h2>
+        <span class="count" id="rules-count"></span>
+      </div>
+      <div class="rules-list" id="rules-list"></div>
+    </section>
+  </main>
+</body>
+</html>
