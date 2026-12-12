@@ -1,0 +1,10 @@
+.git
+.github
+.cache
+bin
+data
+docs
+.env
+.env.*
+ai-transcripts
+*.jsonl

@@ -1,0 +1,39 @@
+app = "td-hk-2026"
+primary_region = "iad"
+# Longer than the server's own shutdown timeout, so a deploy never cuts it short.
+kill_timeout = "15s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  DATA_DIR = "/data"
+
+# The database lives here and survives deploys and restarts.
+[mounts]
+  source = "data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # The engine holds a WebSocket to Twelve Data; it must never be stopped.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    path = "/healthz"
+    interval = "10s"
+    timeout = "2s"
+    grace_period = "5s"
+
+# deploy/run.sh restarts a killed engine inside the machine. This covers the
+# case where the machine itself goes down.
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "1gb"
