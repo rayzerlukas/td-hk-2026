@@ -5,6 +5,10 @@ name: kill-engine
 # hand only; the restart loop in deploy/run.sh brings the engine back.
 on:
   workflow_dispatch:
+    inputs:
+      logs_only:
+        description: Temporary - print the engine logs instead of killing it
+        default: "false"
 
 permissions:
   contents: read
@@ -14,7 +18,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  logs:
+    if: inputs.logs_only == 'true'
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP: td-hk-2026
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: machine state and events
+        run: |
+          flyctl machine list --app "$FLY_APP" || true
+          for id in $(flyctl machine list --app "$FLY_APP" --json | jq -r '.[].id'); do
+            flyctl machine status "$id" --app "$FLY_APP" || true
+          done
+      - name: recent engine logs
+        run: flyctl logs --app "$FLY_APP" --no-tail | grep -v '"msg":"request"' | tail -n 400
+
   kill:
+    if: inputs.logs_only != 'true'
     runs-on: ubuntu-latest
     env:
       FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
