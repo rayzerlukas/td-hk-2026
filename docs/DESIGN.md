@@ -95,9 +95,10 @@ and `1h`, aligned to the UTC epoch; daily rules use `1day`. Anything else is a
   and defaults.
 - In stream rules the six locally computed indicators are accepted, with the
   parameters each one understands.
-- An indicator with several outputs (`macd`, `bbands`) takes an optional `output`
-  (for example `macd_signal`, `lower_band`). Without it the output named like the
-  indicator is used, otherwise the first one in the API's order.
+- An indicator with several lines (`macd`, `bbands`) takes an optional `output`,
+  the line's key in the API response (for example `macd_signal`, `lower_band`).
+  Without it the rule uses the indicator's first line (`macd`, `upper_band`), as
+  the task defines. An unknown `output` is a `400` listing the lines.
 
 **Validation errors** are `{"error": "<json path>: <what is wrong>; <what is
 allowed>"}`, for example
