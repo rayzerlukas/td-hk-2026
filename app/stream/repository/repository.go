@@ -1,6 +1,6 @@
 // Package repository stores what the tick engine must remember across a
-// restart: the fire state of every rule on every symbol, and the last tick of
-// the symbols whose ticks cannot be had again.
+// restart: the fire state of every rule on every symbol, and the last tick
+// and the closed candles of the symbols whose ticks cannot be had again.
 package repository
 
 import (
@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/rayzerlukas/td-hk-2026/pkg/storage"
@@ -30,6 +31,14 @@ type SymbolState struct {
 	Symbol    string
 	LastTime  time.Time
 	LastPrice float64
+}
+
+// Candle is one closed candle of a symbol whose ticks cannot be had again.
+type Candle struct {
+	Symbol   string
+	Interval string
+	Start    time.Time
+	Close    float64
 }
 
 // Repository reads stream state through the database's reader pool. Writes
@@ -124,4 +133,45 @@ func (r *Repository) Symbols(ctx context.Context) ([]SymbolState, error) {
 		return nil, fmt.Errorf("load symbol state: %w", err)
 	}
 	return states, nil
+}
+
+// SaveCandle inserts a closed candle, or replaces its close if the candle is
+// already stored: a late price can correct a candle after it has closed.
+func (r *Repository) SaveCandle(ctx context.Context, tx *sql.Tx, c Candle) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO candles (symbol, interval, start, close)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (symbol, interval, start) DO UPDATE SET close = excluded.close`,
+		c.Symbol, c.Interval, storage.ToUnixNano(c.Start), c.Close)
+	if err != nil {
+		return fmt.Errorf("save %s candle of %s: %w", c.Interval, c.Symbol, err)
+	}
+	return nil
+}
+
+// Candles returns the most recent closed candles of a symbol on an interval,
+// at most limit of them, oldest first (used at startup).
+func (r *Repository) Candles(ctx context.Context, symbol, interval string, limit int) ([]Candle, error) {
+	rows, err := r.db.Reader().QueryContext(ctx, `
+		SELECT start, close FROM candles
+		WHERE symbol = ? AND interval = ?
+		ORDER BY start DESC LIMIT ?`, symbol, interval, limit)
+	if err != nil {
+		return nil, fmt.Errorf("load %s candles of %s: %w", interval, symbol, err)
+	}
+	var candles []Candle
+	for rows.Next() {
+		c := Candle{Symbol: symbol, Interval: interval}
+		var start int64
+		if err := rows.Scan(&start, &c.Close); err != nil {
+			return nil, errors.Join(fmt.Errorf("load %s candles of %s: %w", interval, symbol, err), rows.Close())
+		}
+		c.Start = storage.FromUnixNano(start)
+		candles = append(candles, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("load %s candles of %s: %w", interval, symbol, err)
+	}
+	slices.Reverse(candles)
+	return candles, nil
 }

@@ -16,7 +16,22 @@ const EvalPrefix = "EVAL:"
 type Tick struct {
 	Symbol string
 	Price  float64
-	Time   time.Time
+	// Time is the moment of the price. It becomes an alert's triggered_at,
+	// and it is what the order of a symbol's ticks is checked on.
+	Time time.Time
+	// Minute is the candle minute the price belongs to; the zero value means
+	// the minute of Time. The two differ on the live stream, which stamps a
+	// price with the minute it counts for and can send one for a minute that
+	// is already over.
+	Minute time.Time
+}
+
+// CandleTime returns the time that decides which candle the price goes into.
+func (t *Tick) CandleTime() time.Time {
+	if t.Minute.IsZero() {
+		return t.Time
+	}
+	return t.Minute
 }
 
 // TickError rejects a batch of ticks because of the tick at Index. A batch is

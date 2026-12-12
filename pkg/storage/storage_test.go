@@ -285,7 +285,7 @@ func TestMigrateKeepsDeployedRules(t *testing.T) {
 	if n := countRules(t, db); n != 1 {
 		t.Errorf("rules after upgrade = %d, want 1", n)
 	}
-	for _, table := range []string{"alerts", "rule_state", "symbol_state"} {
+	for _, table := range []string{"alerts", "rule_state", "symbol_state", "candles"} {
 		var n int
 		if err := db.Reader().QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
 			t.Errorf("table %s after upgrade: %v", table, err)

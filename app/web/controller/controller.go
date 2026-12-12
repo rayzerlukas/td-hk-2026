@@ -22,18 +22,26 @@ type CreditSource interface {
 	Stats() twelvedata.ClientStats
 }
 
+// SeriesSource is the tick engine as the status endpoint sees it.
+type SeriesSource interface {
+	// SeriesStats returns the number of candle series and how many of them
+	// are ready to serve indicator values.
+	SeriesStats() (total, ready int)
+}
+
 // Controller handles the engine's own endpoints.
 type Controller struct {
 	stream    StreamSource
 	streamOff string
 	credits   CreditSource
+	series    SeriesSource
 }
 
 // New returns the controller. stream is nil when the live price stream is
 // switched off; streamOff then says why. credits is nil when no Twelve Data
 // key is configured and the engine makes no REST calls.
-func New(stream StreamSource, streamOff string, credits CreditSource) *Controller {
-	return &Controller{stream: stream, streamOff: streamOff, credits: credits}
+func New(stream StreamSource, streamOff string, credits CreditSource, series SeriesSource) *Controller {
+	return &Controller{stream: stream, streamOff: streamOff, credits: credits, series: series}
 }
 
 // Register adds the controller's routes to r.
@@ -81,16 +89,31 @@ type creditStatus struct {
 	RateLimited int64   `json:"rate_limited"`
 }
 
+// seriesStatus is the "series" object of GET /status: the candle series the
+// engine builds, and how many of them still wait for their history. The
+// rules on a series that is warming are not evaluated.
+type seriesStatus struct {
+	Total   int `json:"total"`
+	Ready   int `json:"ready"`
+	Warming int `json:"warming"`
+}
+
 // statusBody is the body of GET /status. It is a struct rather than a map
 // so that the keys keep this order.
 type statusBody struct {
 	Stream streamStatus `json:"stream"`
 	// Credits is null when no Twelve Data key is configured.
 	Credits *creditStatus `json:"credits"`
+	Series  seriesStatus  `json:"series"`
 }
 
 func (ctl *Controller) status(c *gin.Context) {
-	c.JSON(http.StatusOK, statusBody{Stream: ctl.streamStatus(), Credits: ctl.creditStatus()})
+	total, ready := ctl.series.SeriesStats()
+	c.JSON(http.StatusOK, statusBody{
+		Stream:  ctl.streamStatus(),
+		Credits: ctl.creditStatus(),
+		Series:  seriesStatus{Total: total, Ready: ready, Warming: total - ready},
+	})
 }
 
 func (ctl *Controller) creditStatus() *creditStatus {

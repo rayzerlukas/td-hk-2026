@@ -22,6 +22,9 @@ type writeSet struct {
 	// many ticks changed it; its values are read when the set is written.
 	bindings []*binding
 	symbols  []*symbolState
+	// candles are the candles that persistent symbols closed, and the ones a
+	// late price corrected, in the order that happened.
+	candles []streamrepo.Candle
 }
 
 // ruleChange is a rule creation (created is set) or a deletion.
@@ -31,7 +34,7 @@ type ruleChange struct {
 }
 
 func (w *writeSet) empty() bool {
-	return len(w.rules) == 0 && len(w.alerts) == 0 && len(w.bindings) == 0 && len(w.symbols) == 0
+	return len(w.rules) == 0 && len(w.alerts) == 0 && len(w.bindings) == 0 && len(w.symbols) == 0 && len(w.candles) == 0
 }
 
 // reset empties the set for the next group, keeping its capacity. The
@@ -48,7 +51,9 @@ func (w *writeSet) reset() {
 	clear(w.alerts)
 	clear(w.bindings)
 	clear(w.symbols)
+	clear(w.candles)
 	w.rules, w.alerts, w.bindings, w.symbols = w.rules[:0], w.alerts[:0], w.bindings[:0], w.symbols[:0]
+	w.candles = w.candles[:0]
 }
 
 // commit stores the write set in one transaction and empties it. A group
@@ -94,6 +99,11 @@ func (e *Engine) commit(ctx context.Context) error {
 				LastPrice: s.cur.price,
 			})
 			if err != nil {
+				return err
+			}
+		}
+		for _, c := range w.candles {
+			if err := e.state.SaveCandle(ctx, tx, c); err != nil {
 				return err
 			}
 		}
